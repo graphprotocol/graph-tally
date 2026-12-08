@@ -46,12 +46,29 @@ struct Args {
     #[arg(long, default_value_t = 100 * 1024, env = "GRAPH_TALLY_MAX_RESPONSE_BODY_SIZE")]
     max_response_body_size: u32,
 
-    /// Maximum number of concurrent connections.
+    /// Maximum number of concurrent JSON-RPC connections. Over HTTP, jsonrpsee counts each
+    /// request in flight as one; over the limit it answers HTTP 429. It does not apply to gRPC.
     /// Defaults to 32.
     #[arg(long, default_value_t = 32, env = "GRAPH_TALLY_MAX_CONNECTIONS")]
     max_connections: u32,
 
-    /// Maximum time in seconds allowed for processing a request.
+    /// Maximum number of requests waiting for verification, gRPC and JSON-RPC together.
+    /// Requests still uploading their bodies do not count. While the queue is full, a new gRPC
+    /// request is refused at once with UNAVAILABLE; a request whose body arrives when the queue
+    /// is full evicts the oldest waiting one instead (gRPC UNAVAILABLE, JSON-RPC error -32000).
+    /// Defaults to 64: in load tests on 2 to 8 CPUs it kept goodput at capacity under overload,
+    /// and it bounds the bodies held by waiting gRPC requests to 256 MiB (64 × the 4 MiB message
+    /// limit).
+    #[arg(
+        long,
+        default_value_t = 64,
+        env = "GRAPH_TALLY_MAX_PENDING_VERIFICATIONS"
+    )]
+    max_pending_verifications: usize,
+
+    /// Maximum time in seconds allowed for a request, receiving its body included.
+    /// A request past it ends with DEADLINE_EXCEEDED (gRPC) or HTTP 408 (JSON-RPC), and
+    /// its work stops.
     /// This timeout protects against Slowloris-style DoS attacks by ensuring
     /// that connections cannot be held open indefinitely.
     /// Defaults to 60 seconds.
@@ -84,6 +101,7 @@ impl std::fmt::Debug for Args {
             .field("max_request_body_size", &self.max_request_body_size)
             .field("max_response_body_size", &self.max_response_body_size)
             .field("max_connections", &self.max_connections)
+            .field("max_pending_verifications", &self.max_pending_verifications)
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("metrics_port", &self.metrics_port)
             .field("domain_chain_id", &self.domain_chain_id)
@@ -149,6 +167,7 @@ async fn main() -> Result<()> {
         args.max_request_body_size,
         args.max_response_body_size,
         args.max_connections,
+        args.max_pending_verifications,
         Duration::from_secs(args.request_timeout_secs),
         kafka,
     )

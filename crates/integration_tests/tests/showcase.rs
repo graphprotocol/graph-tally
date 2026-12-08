@@ -893,6 +893,7 @@ async fn start_sender_aggregator(
         http_request_size_limit,
         http_response_size_limit,
         http_max_concurrent_connections,
+        64,
         Duration::from_secs(60),
         None,
     )

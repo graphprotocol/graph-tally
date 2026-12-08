@@ -34,6 +34,7 @@ async fn aggregation_test() {
         max_request_body_size,
         max_response_body_size,
         max_concurrent_connections,
+        64,
         Duration::from_secs(60),
         None,
     )
