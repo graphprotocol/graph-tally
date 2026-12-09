@@ -1,22 +1,38 @@
-use std::{fmt::Debug, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    panic::{self, AssertUnwindSafe},
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
-use axum::{error_handling::HandleError, routing::post_service, BoxError, Router};
+use axum::{
+    error_handling::{HandleError, HandleErrorLayer},
+    extract::State,
+    middleware::{self, Next},
+    response::{IntoResponse, Response as HttpResponse},
+    routing::post_service,
+    BoxError, Router,
+};
 use graph_tally_core::signed_message::Eip712SignedMessage;
 use graph_tally_graph::{Receipt, ReceiptAggregateVoucher};
 use hyper::StatusCode;
 use jsonrpsee::{
+    core::async_trait,
     proc_macros::rpc,
     server::{ServerBuilder, ServerConfig, ServerHandle, TowerService},
 };
 use lazy_static::lazy_static;
 use log::{error, info};
-use prometheus::{register_counter, register_int_counter, Counter, IntCounter};
+use prometheus::{
+    exponential_buckets, register_counter, register_histogram, register_int_counter,
+    register_int_gauge, Counter, Histogram, IntCounter, IntGauge,
+};
 use thegraph_core::alloy::{dyn_abi::Eip712Domain, primitives::Address};
-use tokio::{net::TcpListener, signal, task::JoinHandle};
+use tokio::{net::TcpListener, signal, sync::oneshot, task::JoinHandle};
 use tonic::{codec::CompressionEncoding, service::Routes, Request, Response, Status};
-use tower::{layer::util::Identity, make::Shared};
-use tower_http::timeout::TimeoutLayer;
+use tower::{layer::util::Identity, make::Shared, ServiceBuilder};
 
 #[allow(deprecated)]
 use crate::grpc::v2;
@@ -30,6 +46,7 @@ use crate::{
     grpc::graph_tally,
     jsonrpsee_helpers::{JsonRpcError, JsonRpcResponse, JsonRpcResult, JsonRpcWarning},
     signers::SignerRegistry,
+    slots::Slots,
 };
 
 // Register the metrics into the global metrics registry.
@@ -75,6 +92,40 @@ lazy_static! {
         "Number of failed Kafka publish attempts for RAV records."
     )
     .unwrap();
+    static ref REQUEST_REFUSED_COUNTER: IntCounter = register_int_counter!(
+        "request_refused_count",
+        "Number of requests refused because the verification queue was full."
+    )
+    .unwrap();
+    static ref REQUEST_TIMEOUT_COUNTER: IntCounter = register_int_counter!(
+        "request_timeout_count",
+        "Number of requests that exceeded the request timeout."
+    )
+    .unwrap();
+    static ref AGGREGATION_CANCELLED_COUNTER: IntCounter = register_int_counter!(
+        "aggregation_cancelled_count",
+        "Number of aggregation requests dropped (client cancel or timeout) before their \
+         verification finished."
+    )
+    .unwrap();
+    static ref AGGREGATION_QUEUE_DEPTH: IntGauge = register_int_gauge!(
+        "aggregation_queue_depth",
+        "Number of aggregation requests waiting for verification."
+    )
+    .unwrap();
+    static ref AGGREGATION_QUEUE_WAIT: Histogram = register_histogram!(
+        "aggregation_queue_wait_seconds",
+        "Time aggregation requests waited for verification, including those dropped while \
+         waiting.",
+        exponential_buckets(0.001, 2.0, 17).unwrap()
+    )
+    .unwrap();
+    static ref AGGREGATION_VERIFICATION_TIME: Histogram = register_histogram!(
+        "aggregation_verification_seconds",
+        "Time spent verifying and aggregating the receipts of one request.",
+        exponential_buckets(0.001, 2.0, 15).unwrap()
+    )
+    .unwrap();
 }
 
 /// Generates the `RpcServer` trait that is used to define the JSON-RPC API.
@@ -97,7 +148,7 @@ pub trait Rpc {
     /// Aggregates the given receipts into a receipt aggregate voucher.
     /// Returns an error if the user expected API version is not supported.
     #[method(name = "aggregate_receipts")]
-    fn aggregate_receipts(
+    async fn aggregate_receipts(
         &self,
         api_version: String,
         receipts: Vec<Eip712SignedMessage<Receipt>>,
@@ -112,6 +163,117 @@ struct RpcImpl {
     signers: Arc<SignerRegistry>,
     domain_separator: Eip712Domain,
     kafka: Option<rdkafka::producer::ThreadedProducer<rdkafka::producer::DefaultProducerContext>>,
+    /// One verification at a time, with a bounded queue; see [`RpcImpl::verify`].
+    verification: Arc<Slots>,
+}
+
+impl RpcImpl {
+    /// Checks and aggregates `receipts`; see [`RpcImpl::verify`].
+    async fn aggregate(
+        &self,
+        receipts: Vec<Eip712SignedMessage<Receipt>>,
+        previous_rav: Option<Eip712SignedMessage<ReceiptAggregateVoucher>>,
+    ) -> Result<Eip712SignedMessage<ReceiptAggregateVoucher>> {
+        let (signers, domain_separator) = (self.signers.clone(), self.domain_separator.clone());
+        self.verify(move |is_cancelled| {
+            aggregator::check_and_aggregate_receipts(
+                &domain_separator,
+                &receipts,
+                previous_rav,
+                &signers,
+                is_cancelled,
+            )
+        })
+        .await?
+    }
+
+    /// Runs `job` on the rayon pool once it is this request's turn; see [`on_rayon`].
+    ///
+    /// One request at a time, on the whole pool, so each finishes as soon as it can. Handed
+    /// several, rayon interleaves them (a thread waiting on part of one starts another), and they
+    /// all finish late together, past their clients' deadlines. The rest wait here, newest first
+    /// (see [`Slots`]), where a request that is dropped costs nothing.
+    async fn verify<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> T + Send + 'static,
+    ) -> Result<T> {
+        let mut dropped = OnDrop::new(|| AGGREGATION_CANCELLED_COUNTER.inc());
+        let slot = {
+            let queued = Instant::now();
+            AGGREGATION_QUEUE_DEPTH.inc();
+            let _left_queue = OnDrop::new(move || {
+                AGGREGATION_QUEUE_DEPTH.dec();
+                AGGREGATION_QUEUE_WAIT.observe(queued.elapsed().as_secs_f64());
+            });
+            self.verification.acquire().await
+        };
+        let Some(_slot) = slot else {
+            dropped.disarm();
+            REQUEST_REFUSED_COUNTER.inc();
+            return Err(Refused.into());
+        };
+        let started = Instant::now();
+        let value = on_rayon(job).await;
+        AGGREGATION_VERIFICATION_TIME.observe(started.elapsed().as_secs_f64());
+        dropped.disarm();
+        Ok(value)
+    }
+}
+
+/// Runs a closure when dropped, unless disarmed.
+struct OnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> OnDrop<F> {
+    fn new(f: F) -> Self {
+        Self(Some(f))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+/// The request was refused a place in the verification queue: see [`Slots`].
+#[derive(Debug)]
+struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("aggregator verification queue full, retry later")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Runs CPU-bound `job` on the rayon pool and awaits its result.
+///
+/// Signature recovery takes seconds for a large batch. Run inline, it holds a tokio worker for
+/// that long, and with few workers the runtime stops accepting streams and serving `/metrics`.
+///
+/// `job` gets a probe that turns true once the returned future is dropped, as it is when the
+/// client resets the stream or the request times out, so abandoned work can stop early.
+async fn on_rayon<T: Send + 'static>(
+    job: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = oneshot::channel();
+    rayon::spawn(move || {
+        // Caught here and resumed on the caller's task, as if `job` had run inline: an
+        // uncaught panic on a rayon thread aborts the process.
+        let result = panic::catch_unwind(AssertUnwindSafe(|| job(&|| tx.is_closed())));
+        let _ = tx.send(result);
+    });
+    match rx.await.expect("the rayon job always sends its result") {
+        Ok(value) => value,
+        Err(panic) => panic::resume_unwind(panic),
+    }
 }
 
 /// Helper method that checks if the given API version is supported.
@@ -143,10 +305,9 @@ fn check_api_version_deprecation(api_version: &GraphTallyRpcApiVersion) -> Optio
     }
 }
 
-fn aggregate_receipts_(
+async fn aggregate_receipts_(
+    rpc: &RpcImpl,
     api_version: String,
-    signers: &SignerRegistry,
-    domain_separator: &Eip712Domain,
     receipts: Vec<Eip712SignedMessage<Receipt>>,
     previous_rav: Option<Eip712SignedMessage<ReceiptAggregateVoucher>>,
 ) -> JsonRpcResult<Eip712SignedMessage<ReceiptAggregateVoucher>> {
@@ -178,16 +339,16 @@ fn aggregate_receipts_(
     log::debug!("Processing receipts");
 
     // Execute aggregation
-    let res = aggregator::check_and_aggregate_receipts(
-        domain_separator,
-        &receipts,
-        previous_rav,
-        signers,
-    );
+    let res = rpc.aggregate(receipts, previous_rav).await;
 
     // Handle aggregation error
     match res {
         Ok(res) => Ok(JsonRpcResponse::warn(res, warnings)),
+        Err(e) if e.is::<Refused>() => Err(jsonrpsee::types::ErrorObject::owned(
+            JsonRpcErrorCode::Generic as i32,
+            e.to_string(),
+            None::<()>,
+        )),
         Err(e) => Err(jsonrpsee::types::ErrorObject::owned(
             JsonRpcErrorCode::Aggregation as i32,
             e.to_string(),
@@ -220,12 +381,7 @@ impl v2::tap_aggregator_server::TapAggregator for RpcImpl {
         let receipts_grt: u128 = receipts.iter().map(|r| r.message.value).sum();
         let receipts_count: u64 = receipts.len() as u64;
 
-        match aggregator::check_and_aggregate_receipts(
-            &self.domain_separator,
-            receipts.as_slice(),
-            previous_rav,
-            &self.signers,
-        ) {
+        match self.aggregate(receipts, previous_rav).await {
             Ok(res) => {
                 TOTAL_GRT_AGGREGATED.inc_by(receipts_grt as f64);
                 TOTAL_AGGREGATED_RECEIPTS.inc_by(receipts_count);
@@ -244,6 +400,7 @@ impl v2::tap_aggregator_server::TapAggregator for RpcImpl {
                 };
                 Ok(Response::new(response))
             }
+            Err(e) if e.is::<Refused>() => Err(Status::unavailable(e.to_string())),
             Err(e) => {
                 AGGREGATION_FAILURE_COUNTER.inc();
                 Err(Status::failed_precondition(e.to_string()))
@@ -275,12 +432,7 @@ impl graph_tally::graph_tally_aggregator_server::GraphTallyAggregator for RpcImp
         let receipts_grt: u128 = receipts.iter().map(|r| r.message.value).sum();
         let receipts_count: u64 = receipts.len() as u64;
 
-        match aggregator::check_and_aggregate_receipts(
-            &self.domain_separator,
-            receipts.as_slice(),
-            previous_rav,
-            &self.signers,
-        ) {
+        match self.aggregate(receipts, previous_rav).await {
             Ok(res) => {
                 TOTAL_GRT_AGGREGATED.inc_by(receipts_grt as f64);
                 TOTAL_AGGREGATED_RECEIPTS.inc_by(receipts_count);
@@ -299,6 +451,7 @@ impl graph_tally::graph_tally_aggregator_server::GraphTallyAggregator for RpcImp
                 };
                 Ok(Response::new(response))
             }
+            Err(e) if e.is::<Refused>() => Err(Status::unavailable(e.to_string())),
             Err(e) => {
                 AGGREGATION_FAILURE_COUNTER.inc();
                 Err(Status::failed_precondition(e.to_string()))
@@ -307,6 +460,7 @@ impl graph_tally::graph_tally_aggregator_server::GraphTallyAggregator for RpcImp
     }
 }
 
+#[async_trait]
 impl RpcServer for RpcImpl {
     fn api_versions(&self) -> JsonRpcResult<GraphTallyRpcApiVersionsInfo> {
         Ok(JsonRpcResponse::ok(graph_tally_rpc_api_versions_info()))
@@ -316,7 +470,7 @@ impl RpcServer for RpcImpl {
         Ok(JsonRpcResponse::ok(self.domain_separator.clone()))
     }
 
-    fn aggregate_receipts(
+    async fn aggregate_receipts(
         &self,
         api_version: String,
         receipts: Vec<Eip712SignedMessage<Receipt>>,
@@ -326,13 +480,7 @@ impl RpcServer for RpcImpl {
         let receipts_grt: u128 = receipts.iter().map(|r| r.message.value).sum();
         let receipts_count: u64 = receipts.len() as u64;
 
-        match aggregate_receipts_(
-            api_version,
-            &self.signers,
-            &self.domain_separator,
-            receipts,
-            previous_rav,
-        ) {
+        match aggregate_receipts_(self, api_version, receipts, previous_rav).await {
             Ok(res) => {
                 TOTAL_GRT_AGGREGATED.inc_by(receipts_grt as f64);
                 TOTAL_AGGREGATED_RECEIPTS.inc_by(receipts_count);
@@ -347,6 +495,8 @@ impl RpcServer for RpcImpl {
                 }
                 Ok(res)
             }
+            // A refusal is counted as such, not as a failed aggregation.
+            Err(e) if e.code() == JsonRpcErrorCode::Generic as i32 => Err(e),
             Err(e) => {
                 AGGREGATION_FAILURE_COUNTER.inc();
                 Err(e)
@@ -363,6 +513,7 @@ pub async fn run_server(
     max_request_body_size: u32,
     max_response_body_size: u32,
     max_concurrent_connections: u32,
+    max_pending_verifications: usize,
     request_timeout: Duration,
     kafka: Option<rdkafka::producer::ThreadedProducer<rdkafka::producer::DefaultProducerContext>>,
 ) -> Result<(JoinHandle<()>, std::net::SocketAddr)> {
@@ -371,6 +522,7 @@ pub async fn run_server(
         signers,
         domain_separator,
         kafka,
+        verification: Slots::new(1, max_pending_verifications),
     };
     let (json_rpc_service, _) = create_json_rpc_service(
         rpc_impl.clone(),
@@ -390,22 +542,27 @@ pub async fn run_server(
             "/",
             HandleError::new(post_service(json_rpc_service), handle_anyhow_error),
         )
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            request_timeout,
-        ));
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(json_rpc_timeout))
+                .timeout(request_timeout),
+        );
 
+    let verification = rpc_impl.verification.clone();
     let grpc_service = create_grpc_service(rpc_impl)?;
 
-    let grpc_router = Router::new()
-        .layer(tower::limit::ConcurrencyLimitLayer::new(
-            max_concurrent_connections as usize,
-        ))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            request_timeout,
-        ))
-        .merge(grpc_service.into_axum_router());
+    // `layer` wraps only the routes already present, and wraps each of them separately, so it
+    // comes after the gRPC routes and the limit is global: one semaphore for every route.
+    // Layered after the gRPC routes are in place: axum's `layer` wraps only existing routes.
+    let grpc_router = grpc_service.into_axum_router().layer(
+        ServiceBuilder::new()
+            .layer(HandleErrorLayer::new(grpc_timeout_status))
+            .timeout(request_timeout)
+            .layer(middleware::from_fn_with_state(
+                verification,
+                refuse_while_full,
+            )),
+    );
 
     let service = tower::steer::Steer::new(
         [json_rpc_router, grpc_router],
@@ -443,6 +600,40 @@ pub async fn run_server(
     });
 
     Ok((handle, addr))
+}
+
+/// Refuses a gRPC request before its body is read while the verification queue is full. Admitted,
+/// it would upload its body only to evict the oldest waiting request, and under a retry storm
+/// those uploads cost the CPU that verification needs. Requests still uploading do not count
+/// towards the queue, so slow uploads cannot hold it full.
+async fn refuse_while_full(
+    State(verification): State<Arc<Slots>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> HttpResponse {
+    if verification.is_full() {
+        REQUEST_REFUSED_COUNTER.inc();
+        return Status::unavailable(Refused.to_string())
+            .into_http::<axum::body::Body>()
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// Answers a JSON-RPC request that exceeded the request timeout, the only error its timeout
+/// layer returns.
+async fn json_rpc_timeout(_: BoxError) -> StatusCode {
+    REQUEST_TIMEOUT_COUNTER.inc();
+    StatusCode::REQUEST_TIMEOUT
+}
+
+/// Answers a gRPC request that exceeded the request timeout, the only error its timeout layer
+/// returns, with DEADLINE_EXCEEDED. As an HTTP error, clients would see UNKNOWN.
+async fn grpc_timeout_status(_: BoxError) -> HttpResponse {
+    REQUEST_TIMEOUT_COUNTER.inc();
+    Status::deadline_exceeded("request exceeded the aggregator's request timeout")
+        .into_http::<axum::body::Body>()
+        .into_response()
 }
 
 /// Graceful shutdown handler
@@ -537,7 +728,11 @@ fn produce_kafka_records<K: Debug>(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 mod tests {
-    use std::{str::FromStr, sync::Arc, time::Duration};
+    use std::{
+        str::FromStr,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
     use graph_tally_core::{graph_tally_eip712_domain, signed_message::Eip712SignedMessage};
     use graph_tally_graph::{Receipt, ReceiptAggregateVoucher};
@@ -548,8 +743,14 @@ mod tests {
         primitives::{Address, FixedBytes},
         signers::local::PrivateKeySigner,
     };
+    use tokio::task::JoinHandle;
 
-    use crate::{server, signers::SignerRegistry};
+    use crate::{
+        grpc::graph_tally::{self, graph_tally_aggregator_server::GraphTallyAggregator},
+        server,
+        signers::SignerRegistry,
+        slots::Slots,
+    };
 
     #[derive(Clone)]
     struct Keys {
@@ -608,6 +809,111 @@ mod tests {
         Duration::from_secs(60)
     }
 
+    /// Dropping the future that awaits an offloaded job, as a client reset or a timeout does,
+    /// tells the job to stop.
+    #[tokio::test]
+    async fn dropping_the_request_cancels_its_job() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(server::on_rayon(move |is_cancelled| {
+            started_tx.send(()).unwrap();
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while !is_cancelled() && Instant::now() < give_up {
+                std::thread::yield_now();
+            }
+            seen_tx.send(is_cancelled()).unwrap();
+        }));
+
+        started_rx.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert!(
+            seen_rx.await.unwrap(),
+            "the job did not see its request dropped"
+        );
+    }
+
+    fn rpc(max_waiting: usize) -> server::RpcImpl {
+        server::RpcImpl {
+            signers: Arc::new(SignerRegistry::build([(payer(), keys().wallet)], []).unwrap()),
+            domain_separator: domain_separator(),
+            kafka: None,
+            verification: Slots::new(1, max_waiting),
+        }
+    }
+
+    /// Takes the verification slot with a job that runs until `release` is sent.
+    async fn hold(rpc: &server::RpcImpl) -> (std::sync::mpsc::Sender<()>, JoinHandle<()>) {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let rpc = rpc.clone();
+        let job = tokio::spawn(async move {
+            rpc.verify(move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .await
+            .unwrap()
+        });
+        started_rx.await.unwrap();
+        (release_tx, job)
+    }
+
+    /// One verification at a time, and the newest waiting request goes next.
+    #[tokio::test]
+    async fn verifies_one_request_at_a_time_newest_first() {
+        let rpc = rpc(usize::MAX);
+        let (release, first) = hold(&rpc).await;
+        let (order_tx, mut order) = tokio::sync::mpsc::unbounded_channel();
+        for (queued, name) in ["older", "newer"].into_iter().enumerate() {
+            let (waiting, order_tx) = (rpc.clone(), order_tx.clone());
+            tokio::spawn(async move { waiting.verify(move |_| order_tx.send(name)).await });
+            let queues = async {
+                while rpc.verification.waiting() <= queued {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), queues)
+                .await
+                .expect("did not queue behind the first");
+        }
+
+        let early = tokio::time::timeout(Duration::from_millis(200), order.recv()).await;
+        assert!(early.is_err(), "{early:?} verified alongside the first");
+        release.send(()).unwrap();
+        first.await.unwrap();
+        assert_eq!(order.recv().await, Some("newer"));
+        assert_eq!(order.recv().await, Some("older"));
+    }
+
+    /// A request refused a place in the queue gets UNAVAILABLE, not a failed aggregation.
+    #[tokio::test]
+    async fn a_refused_request_gets_unavailable() {
+        let rpc = rpc(0);
+        let (release, first) = hold(&rpc).await;
+
+        let status = GraphTallyAggregator::aggregate_receipts(
+            &rpc,
+            tonic::Request::new(graph_tally::RavRequest::new(vec![], None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+
+        release.send(()).unwrap();
+        first.await.unwrap();
+    }
+
+    /// A panic in an offloaded job reaches the request, as it would inline, instead of
+    /// aborting the process from a rayon thread.
+    #[tokio::test]
+    async fn offloaded_panic_reaches_the_request() {
+        let err = tokio::spawn(server::on_rayon(|_| panic!("job panicked")))
+            .await
+            .unwrap_err();
+        assert!(err.is_panic());
+    }
+
     #[rstest]
     #[tokio::test]
     async fn protocol_version(
@@ -629,6 +935,7 @@ mod tests {
             http_request_size_limit,
             http_response_size_limit,
             http_max_concurrent_connections,
+            64,
             request_timeout,
             None,
         )
@@ -691,6 +998,7 @@ mod tests {
             http_request_size_limit,
             http_response_size_limit,
             http_max_concurrent_connections,
+            64,
             request_timeout,
             None,
         )
@@ -791,6 +1099,7 @@ mod tests {
             http_request_size_limit,
             http_response_size_limit,
             http_max_concurrent_connections,
+            64,
             request_timeout,
             None,
         )
@@ -877,6 +1186,7 @@ mod tests {
             http_request_size_limit,
             http_response_size_limit,
             http_max_concurrent_connections,
+            64,
             request_timeout,
             None,
         )
@@ -973,6 +1283,7 @@ mod tests {
             http_request_size_limit,
             http_response_size_limit,
             http_max_concurrent_connections,
+            64,
             request_timeout,
             None,
         )

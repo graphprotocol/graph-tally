@@ -17,6 +17,7 @@ pub fn check_and_aggregate_receipts(
     receipts: &[Eip712SignedMessage<Receipt>],
     previous_rav: Option<Eip712SignedMessage<ReceiptAggregateVoucher>>,
     signers: &SignerRegistry,
+    is_cancelled: impl Fn() -> bool + Sync,
 ) -> Result<Eip712SignedMessage<ReceiptAggregateVoucher>> {
     check_signatures_unique(receipts)?;
 
@@ -44,7 +45,13 @@ pub fn check_and_aggregate_receipts(
     // Check that the receipts are signed by a signer accepted for *this payer*. A signer
     // accepted for some other payer is not interchangeable: the RAV carries this payer, and
     // the collector requires its signer to be authorized for it.
+    //
+    // Signature recovery is nearly all of the cost, so `is_cancelled` is polled before each
+    // one: a request nobody is waiting for stops within one recovery per thread.
     receipts.par_iter().try_for_each(|receipt| {
+        if is_cancelled() {
+            bail!("aggregation cancelled");
+        }
         check_signature_is_from_one_of_addresses(receipt, domain_separator, accepted_addresses)
     })?;
 
@@ -292,9 +299,14 @@ mod tests {
 
         for (payer, expected) in [(payer_a, &signer_a), (payer_b, &signer_b)] {
             let receipts = vec![receipt_for(&domain_separator, payer, expected, 42)];
-            let rav =
-                super::check_and_aggregate_receipts(&domain_separator, &receipts, None, &registry)
-                    .unwrap();
+            let rav = super::check_and_aggregate_receipts(
+                &domain_separator,
+                &receipts,
+                None,
+                &registry,
+                || false,
+            )
+            .unwrap();
             assert_eq!(rav.message.payer, payer);
             assert_eq!(
                 rav.recover_signer(&domain_separator).unwrap(),
@@ -314,9 +326,14 @@ mod tests {
 
         let unknown = Address::repeat_byte(0xcc);
         let receipts = vec![receipt_for(&domain_separator, unknown, &signer_a, 42)];
-        let err =
-            super::check_and_aggregate_receipts(&domain_separator, &receipts, None, &registry)
-                .unwrap_err();
+        let err = super::check_and_aggregate_receipts(
+            &domain_separator,
+            &receipts,
+            None,
+            &registry,
+            || false,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("no signing key configured"));
     }
 
@@ -332,9 +349,14 @@ mod tests {
 
         // Receipts claiming payer A, signed by payer B's signer.
         let receipts = vec![receipt_for(&domain_separator, payer_a, &signer_b, 42)];
-        let err =
-            super::check_and_aggregate_receipts(&domain_separator, &receipts, None, &registry)
-                .unwrap_err();
+        let err = super::check_and_aggregate_receipts(
+            &domain_separator,
+            &receipts,
+            None,
+            &registry,
+            || false,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains(&signer_b.address().to_string()));
     }
 
@@ -353,14 +375,43 @@ mod tests {
         .unwrap();
 
         let receipts = vec![receipt_for(&domain_separator, payer, &old_signer, 42)];
-        let rav =
-            super::check_and_aggregate_receipts(&domain_separator, &receipts, None, &registry)
-                .unwrap();
+        let rav = super::check_and_aggregate_receipts(
+            &domain_separator,
+            &receipts,
+            None,
+            &registry,
+            || false,
+        )
+        .unwrap();
         assert_eq!(rav.message.payer, payer);
         assert_eq!(
             rav.recover_signer(&domain_separator).unwrap(),
             new_signer.address(),
         );
+    }
+
+    #[rstest]
+    #[test]
+    /// A cancelled aggregation stops before recovering any signature. The receipts are signed
+    /// by a signer the payer does not accept, so a single recovery would surface as that
+    /// signer's rejection instead of the cancellation.
+    fn cancelled_aggregation_recovers_no_signature(domain_separator: Eip712Domain) {
+        let payer = Address::repeat_byte(0xa1);
+        let registry = SignerRegistry::build([(payer, PrivateKeySigner::random())], []).unwrap();
+        let stranger = PrivateKeySigner::random();
+        let receipts: Vec<_> = (0..64)
+            .map(|value| receipt_for(&domain_separator, payer, &stranger, value))
+            .collect();
+
+        let err = super::check_and_aggregate_receipts(
+            &domain_separator,
+            &receipts,
+            None,
+            &registry,
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "aggregation cancelled");
     }
 
     #[rstest]

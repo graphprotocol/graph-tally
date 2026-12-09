@@ -6,3 +6,4 @@ pub mod jsonrpsee_helpers;
 pub mod metrics;
 pub mod server;
 pub mod signers;
+mod slots;

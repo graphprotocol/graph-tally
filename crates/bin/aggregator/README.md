@@ -39,11 +39,23 @@ Options:
       --max-response-body-size <MAX_RESPONSE_BODY_SIZE>
           Maximum response body size in bytes. Defaults to 100kB [env: GRAPH_TALLY_MAX_RESPONSE_BODY_SIZE=] [default: 102400]
       --max-connections <MAX_CONNECTIONS>
-          Maximum number of concurrent connections. Defaults to 32 [env: GRAPH_TALLY_MAX_CONNECTIONS=] [default: 32]
+          Maximum number of concurrent JSON-RPC connections. Over HTTP, jsonrpsee counts each
+          request in flight as one; over the limit it answers HTTP 429. It does not apply to gRPC.
+          Defaults to 32 [env: GRAPH_TALLY_MAX_CONNECTIONS=] [default: 32]
+      --max-pending-verifications <MAX_PENDING_VERIFICATIONS>
+          Maximum number of requests waiting for verification, gRPC and JSON-RPC together. Requests
+          still uploading their bodies do not count. While the queue is full, a new gRPC request is
+          refused at once with UNAVAILABLE; a request whose body arrives when the queue is full
+          evicts the oldest waiting one instead (gRPC UNAVAILABLE, JSON-RPC error -32000). Defaults
+          to 64: in load tests on 2 to 8 CPUs it kept goodput at capacity under overload, and it
+          bounds the bodies held by waiting gRPC requests to 256 MiB (64 × the 4 MiB message limit)
+          [env: GRAPH_TALLY_MAX_PENDING_VERIFICATIONS=] [default: 64]
       --request-timeout-secs <REQUEST_TIMEOUT_SECS>
-          Maximum time in seconds allowed for processing a request. This timeout protects against
-          Slowloris-style DoS attacks by ensuring that connections cannot be held open indefinitely.
-          Defaults to 60 seconds [env: GRAPH_TALLY_REQUEST_TIMEOUT_SECS=] [default: 60]
+          Maximum time in seconds allowed for a request, receiving its body included. A request past
+          it ends with DEADLINE_EXCEEDED (gRPC) or HTTP 408 (JSON-RPC), and its work stops. This
+          timeout protects against Slowloris-style DoS attacks by ensuring that connections cannot be
+          held open indefinitely. Defaults to 60 seconds [env: GRAPH_TALLY_REQUEST_TIMEOUT_SECS=]
+          [default: 60]
       --metrics-port <METRICS_PORT>
           Metrics server port [env: GRAPH_TALLY_METRICS_PORT=] [default: 5000]
       --domain-chain-id <DOMAIN_CHAIN_ID>
@@ -57,6 +69,41 @@ Options:
   -V, --version
           Print version
 ```
+
+## Capacity
+
+Nearly all CPU goes to recovering receipt signers. That work runs on a rayon pool, off the tokio
+runtime that serves requests and `/metrics`, so throughput grows with the CPUs the process gets.
+
+- Each pool sizes itself once from the CPUs the process may use at that moment
+  (`available_parallelism`: the CPU affinity mask, capped by a cgroup CPU quota): tokio at startup,
+  rayon at the first aggregation. Where that is not the CPU the process will get, set
+  `TOKIO_WORKER_THREADS` (I/O) and `RAYON_NUM_THREADS` (verification) explicitly.
+- Requests are verified one at a time, each on the whole pool, newest waiting request first.
+- Limits, and what each protects:
+  - `GRAPH_TALLY_MAX_PENDING_VERIFICATIONS` (default 64) bounds the queue for the CPU: the requests
+    waiting for verification, whose decoded bodies it holds. While the queue is full, a new gRPC
+    request is refused at once, before its body is read. A request whose body arrives when the
+    queue is full evicts the oldest waiting one instead.
+  - `GRAPH_TALLY_MAX_CONNECTIONS` (default 32) bounds concurrent JSON-RPC connections, which over
+    HTTP means JSON-RPC requests in flight. gRPC connections and uploads have no count limit.
+  - `GRAPH_TALLY_REQUEST_TIMEOUT_SECS` bounds every request in time, upload included. It is what
+    bounds slow or stalled gRPC uploads.
+- Newest first is for overload. Clients give up after a deadline, and the newest request is the
+  one most likely to be served before its client does. With client deadlines, it held goodput at
+  capacity where arrival order fell to 17–47 % of it, starting every request at once fell to near
+  zero, and arrival order with a maximum wait matched it only when tuned to the batch size and the
+  client deadline.
+- Its cost is fairness. While a queue persists, even below capacity, the oldest waiting requests
+  are passed over until the queue empties, they are refused, or their client gives up or the request
+  timeout (`GRAPH_TALLY_REQUEST_TIMEOUT_SECS`, 60 s by default) ends them with DEADLINE_EXCEEDED.
+  Nor is there per-client fairness: a client that keeps many requests in flight can take most of
+  the capacity.
+- A request whose client cancels it, or that exceeds the request timeout, stops its verification
+  once each thread finishes its current signature recovery.
+- Metrics: `aggregation_queue_depth`, `aggregation_queue_wait_seconds` (waits that end in a
+  refusal or a cancellation included), `aggregation_verification_seconds`, `request_refused_count`,
+  `request_timeout_count` and `aggregation_cancelled_count`.
 
 ## Signing keys and payers
 
