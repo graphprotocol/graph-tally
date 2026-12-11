@@ -7,6 +7,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     str::FromStr,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use anyhow::{Error, Result};
@@ -869,6 +870,7 @@ async fn start_sender_aggregator(
         domain_separator,
         http_request_size_limit,
         http_response_size_limit,
+        Duration::from_secs(60),
         None,
     )
     .await?;

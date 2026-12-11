@@ -1,6 +1,6 @@
 #![doc = include_str!("../README.md")]
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{anyhow, Context as _, Result};
 use clap::Parser;
@@ -37,14 +37,21 @@ struct Args {
     accepted_signers: Option<String>,
 
     /// Maximum size of a decoded gRPC request message in bytes.
-    /// Defaults to 10MB.
-    #[arg(long, default_value_t = 10 * 1024 * 1024, env = "GRAPH_TALLY_MAX_REQUEST_BODY_SIZE")]
+    /// Defaults to 4MiB, tonic's own default.
+    #[arg(long, default_value_t = 4 * 1024 * 1024, env = "GRAPH_TALLY_MAX_REQUEST_BODY_SIZE")]
     max_request_body_size: u32,
 
     /// Maximum size of an encoded gRPC response message in bytes.
     /// Defaults to 100kB.
     #[arg(long, default_value_t = 100 * 1024, env = "GRAPH_TALLY_MAX_RESPONSE_BODY_SIZE")]
     max_response_body_size: u32,
+
+    /// Maximum time in seconds allowed for processing a request.
+    /// This timeout protects against Slowloris-style DoS attacks by ensuring
+    /// that connections cannot be held open indefinitely.
+    /// Defaults to 60 seconds.
+    #[arg(long, default_value_t = 60, env = "GRAPH_TALLY_REQUEST_TIMEOUT_SECS")]
+    request_timeout_secs: u64,
 
     /// Metrics server port.
     /// Defaults to 5000.
@@ -71,6 +78,7 @@ impl std::fmt::Debug for Args {
             .field("accepted_signers", &self.accepted_signers)
             .field("max_request_body_size", &self.max_request_body_size)
             .field("max_response_body_size", &self.max_response_body_size)
+            .field("request_timeout_secs", &self.request_timeout_secs)
             .field("metrics_port", &self.metrics_port)
             .field("domain_chain_id", &self.domain_chain_id)
             .field("domain_verifying_contract", &self.domain_verifying_contract)
@@ -133,6 +141,7 @@ async fn main() -> Result<()> {
         domain_separator,
         args.max_request_body_size,
         args.max_response_body_size,
+        Duration::from_secs(args.request_timeout_secs),
         kafka,
     )
     .await?;

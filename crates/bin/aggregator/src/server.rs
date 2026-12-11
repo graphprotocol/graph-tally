@@ -1,6 +1,8 @@
-use std::{fmt::Debug, sync::Arc};
+use std::{fmt::Debug, sync::Arc, time::Duration};
 
 use anyhow::Result;
+use axum::Router;
+use hyper::StatusCode;
 use lazy_static::lazy_static;
 use log::{error, info};
 use prometheus::{register_counter, register_int_counter, Counter, IntCounter};
@@ -8,6 +10,7 @@ use thegraph_core::alloy::{dyn_abi::Eip712Domain, primitives::Address};
 use tokio::{net::TcpListener, signal, task::JoinHandle};
 use tonic::{codec::CompressionEncoding, service::Routes, Request, Response, Status};
 use tower::make::Shared;
+use tower_http::timeout::TimeoutLayer;
 
 #[allow(deprecated)]
 use crate::grpc::v2;
@@ -174,6 +177,7 @@ pub async fn run_server(
     domain_separator: Eip712Domain,
     max_request_body_size: u32,
     max_response_body_size: u32,
+    request_timeout: Duration,
     kafka: Option<rdkafka::producer::ThreadedProducer<rdkafka::producer::DefaultProducerContext>>,
 ) -> Result<(JoinHandle<()>, std::net::SocketAddr)> {
     let rpc_impl = RpcImpl {
@@ -184,7 +188,12 @@ pub async fn run_server(
     let grpc_service =
         create_grpc_service(rpc_impl, max_request_body_size, max_response_body_size)?;
 
-    let service = grpc_service.into_axum_router();
+    let service = Router::new()
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            request_timeout,
+        ))
+        .merge(grpc_service.into_axum_router());
 
     // Create a `TcpListener` using tokio.
     let listener = TcpListener::bind(&format!("0.0.0.0:{port}"))
@@ -284,7 +293,7 @@ fn produce_kafka_records<K: Debug>(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 mod tests {
-    use std::{net::SocketAddr, str::FromStr, sync::Arc};
+    use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
     use graph_tally_core::{graph_tally_eip712_domain, signed_message::Eip712SignedMessage};
     use graph_tally_graph::{Receipt, ReceiptAggregateVoucher};
@@ -358,6 +367,11 @@ mod tests {
         100 * 1024
     }
 
+    #[fixture]
+    fn request_timeout() -> Duration {
+        Duration::from_secs(60)
+    }
+
     #[rstest]
     #[case::basic_rav_test (vec![45,56,34,23])]
     #[case::rav_from_zero_valued_receipts (vec![0,0,0,0])]
@@ -366,6 +380,7 @@ mod tests {
         domain_separator: Eip712Domain,
         max_request_body_size: u32,
         max_response_body_size: u32,
+        request_timeout: Duration,
         collection_id: FixedBytes<32>,
         payer: Address,
         data_service: Address,
@@ -398,6 +413,7 @@ mod tests {
             domain_separator.clone(),
             max_request_body_size,
             max_response_body_size,
+            request_timeout,
             None,
         )
         .await
@@ -456,6 +472,7 @@ mod tests {
         domain_separator: Eip712Domain,
         max_request_body_size: u32,
         max_response_body_size: u32,
+        request_timeout: Duration,
         collection_id: FixedBytes<32>,
         payer: Address,
         data_service: Address,
@@ -488,6 +505,7 @@ mod tests {
             domain_separator.clone(),
             max_request_body_size,
             max_response_body_size,
+            request_timeout,
             None,
         )
         .await
@@ -550,6 +568,7 @@ mod tests {
     async fn request_size_limit(
         domain_separator: Eip712Domain,
         max_response_body_size: u32,
+        request_timeout: Duration,
         collection_id: FixedBytes<32>,
         payer: Address,
         data_service: Address,
@@ -591,6 +610,7 @@ mod tests {
             domain_separator.clone(),
             max_request_body_size,
             max_response_body_size,
+            request_timeout,
             None,
         )
         .await

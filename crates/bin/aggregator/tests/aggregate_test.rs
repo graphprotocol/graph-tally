@@ -1,4 +1,4 @@
-use std::{str::FromStr, sync::Arc};
+use std::{str::FromStr, sync::Arc, time::Duration};
 
 #[allow(deprecated)]
 use graph_tally_aggregator::grpc::v2;
@@ -33,6 +33,7 @@ async fn aggregation_test() {
         domain_separator.clone(),
         max_request_body_size,
         max_response_body_size,
+        Duration::from_secs(60),
         None,
     )
     .await

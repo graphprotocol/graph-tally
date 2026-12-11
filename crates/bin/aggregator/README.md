@@ -35,9 +35,13 @@ Options:
           Extra accepted receipt signers per payer, as `;`-separated `<payer>=<signer>` entries
           [env: GRAPH_TALLY_ACCEPTED_SIGNERS=]
       --max-request-body-size <MAX_REQUEST_BODY_SIZE>
-          Maximum size of a decoded gRPC request message in bytes. Defaults to 10MB [env: GRAPH_TALLY_MAX_REQUEST_BODY_SIZE=] [default: 10485760]
+          Maximum size of a decoded gRPC request message in bytes. Defaults to 4MiB, tonic's own default [env: GRAPH_TALLY_MAX_REQUEST_BODY_SIZE=] [default: 4194304]
       --max-response-body-size <MAX_RESPONSE_BODY_SIZE>
           Maximum size of an encoded gRPC response message in bytes. Defaults to 100kB [env: GRAPH_TALLY_MAX_RESPONSE_BODY_SIZE=] [default: 102400]
+      --request-timeout-secs <REQUEST_TIMEOUT_SECS>
+          Maximum time in seconds allowed for processing a request. This timeout protects against
+          Slowloris-style DoS attacks by ensuring that connections cannot be held open indefinitely.
+          Defaults to 60 seconds [env: GRAPH_TALLY_REQUEST_TIMEOUT_SECS=] [default: 60]
       --metrics-port <METRICS_PORT>
           Metrics server port [env: GRAPH_TALLY_METRICS_PORT=] [default: 5000]
       --domain-chain-id <DOMAIN_CHAIN_ID>
@@ -122,11 +126,10 @@ internet.
   - Geofencing, depending on the operator's jurisdiction.
   - HTTP response inspection.
 
-The aggregator applies no connection limit or request timeout of its own, so enforce both at the reverse
-proxy. `GRAPH_TALLY_MAX_CONNECTIONS` and `GRAPH_TALLY_REQUEST_TIMEOUT_SECS` were removed: they never
-applied to gRPC requests. A deployment that still sets them as environment variables starts normally and
-ignores them -- remove them from the manifest. Passing `--max-connections` or `--request-timeout-secs`
-on the command line is now a startup error.
+The aggregator applies no connection limit of its own, so enforce one at the reverse proxy.
+`GRAPH_TALLY_MAX_CONNECTIONS` was removed: it limited JSON-RPC connections and never applied to gRPC
+requests. A deployment that still sets it as an environment variable starts normally and ignores it --
+remove it from the manifest. Passing `--max-connections` on the command line is now a startup error.
 
 The service speaks gRPC over HTTP/2, so a reverse proxy in front of it must forward HTTP/2 (`h2c` to the
 backend). Clients should send requests zstd-compressed, as RAV requests can be quite large.
@@ -149,7 +152,7 @@ conversions to and from `graph_tally_graph` types in this crate's `grpc` module.
 Aggregates the given receipts, together with the optional `previous_rav`, into a new signed receipt
 aggregate voucher. The RAV is signed with the key configured for the payer named in the receipts.
 
-With the default 10MB `--max-request-body-size`, a request fits at least 15,000 receipts (a receipt
+With the default 4MiB `--max-request-body-size`, a request fits at least 15,000 receipts (a receipt
 encodes to about 220 bytes). If you have more receipts to aggregate, call `AggregateReceipts` multiple
 times, passing the previous RAV each time.
 
