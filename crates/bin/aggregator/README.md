@@ -1,6 +1,6 @@
 # Graph Tally Aggregator
 
-A stateless JSON-RPC service that lets clients request an aggregate receipt from a list of individual receipts.
+A stateless gRPC service that lets clients request an aggregate receipt from a list of individual receipts.
 
 Graph Tally Aggregator is run by [gateway](https://github.com/edgeandnode/gateway/blob/main/README.md)
 operators.
@@ -20,14 +20,14 @@ As described in the [gateway README section on Graph Tally](https://github.com/e
 ## Settings
 
 ```txt
-A JSON-RPC service for Graph Tally that lets clients request an aggregate receipt from a list of
+A gRPC service for Graph Tally that lets clients request an aggregate receipt from a list of
 individual receipts.
 
 Usage: graph_tally_aggregator [OPTIONS]
 
 Options:
       --port <PORT>
-          Port to listen on for JSON-RPC requests [env: GRAPH_TALLY_PORT=] [default: 8080]
+          Port to listen on for gRPC requests [env: GRAPH_TALLY_PORT=] [default: 8080]
       --signers <SIGNERS>
           Signing key per payer, as `;`-separated `<payer>=<signer private key>` entries
           [env: GRAPH_TALLY_SIGNERS=]
@@ -35,15 +35,9 @@ Options:
           Extra accepted receipt signers per payer, as `;`-separated `<payer>=<signer>` entries
           [env: GRAPH_TALLY_ACCEPTED_SIGNERS=]
       --max-request-body-size <MAX_REQUEST_BODY_SIZE>
-          Maximum request body size in bytes. Defaults to 10MB [env: GRAPH_TALLY_MAX_REQUEST_BODY_SIZE=] [default: 10485760]
+          Maximum size of a decoded gRPC request message in bytes. Defaults to 10MB [env: GRAPH_TALLY_MAX_REQUEST_BODY_SIZE=] [default: 10485760]
       --max-response-body-size <MAX_RESPONSE_BODY_SIZE>
-          Maximum response body size in bytes. Defaults to 100kB [env: GRAPH_TALLY_MAX_RESPONSE_BODY_SIZE=] [default: 102400]
-      --max-connections <MAX_CONNECTIONS>
-          Maximum number of concurrent connections. Defaults to 32 [env: GRAPH_TALLY_MAX_CONNECTIONS=] [default: 32]
-      --request-timeout-secs <REQUEST_TIMEOUT_SECS>
-          Maximum time in seconds allowed for processing a request. This timeout protects against
-          Slowloris-style DoS attacks by ensuring that connections cannot be held open indefinitely.
-          Defaults to 60 seconds [env: GRAPH_TALLY_REQUEST_TIMEOUT_SECS=] [default: 60]
+          Maximum size of an encoded gRPC response message in bytes. Defaults to 100kB [env: GRAPH_TALLY_MAX_RESPONSE_BODY_SIZE=] [default: 102400]
       --metrics-port <METRICS_PORT>
           Metrics server port [env: GRAPH_TALLY_METRICS_PORT=] [default: 5000]
       --domain-chain-id <DOMAIN_CHAIN_ID>
@@ -127,188 +121,37 @@ internet.
   - DDoS protection, rate limiting, etc.
   - Geofencing, depending on the operator's jurisdiction.
   - HTTP response inspection.
-  - JSON request and response inspection. To validate the inputs, as well as parse JSON-RPC error codes in the response.
 
-It is also recommended that clients use HTTP compression for their HTTP requests to the Graph Tally Aggregator, as RAV requests
-can be quite large.
+The aggregator applies no connection limit or request timeout of its own, so enforce both at the reverse
+proxy. `GRAPH_TALLY_MAX_CONNECTIONS` and `GRAPH_TALLY_REQUEST_TIMEOUT_SECS` were removed: they never
+applied to gRPC requests. A deployment that still sets them as environment variables starts normally and
+ignores them -- remove them from the manifest. Passing `--max-connections` or `--request-timeout-secs`
+on the command line is now a startup error.
 
-## JSON-RPC API
+The service speaks gRPC over HTTP/2, so a reverse proxy in front of it must forward HTTP/2 (`h2c` to the
+backend). Clients should send requests zstd-compressed, as RAV requests can be quite large.
 
-### Common interface
+## gRPC API
 
-#### Request format
+The aggregator serves two gRPC services on the same port. Both have one method, `AggregateReceipts`,
+take the same messages, and run the same aggregation:
 
-The request format is standard, as described in
-[the official spec](https://www.jsonrpc.org/specification#request_object).
+| Service | Proto | Status |
+| ------- | ----- | ------ |
+| `graph_tally.GraphTallyAggregator` | [`proto/graph_tally.proto`](proto/graph_tally.proto) | Current. New clients should use this. |
+| `tap_aggregator.v2.TapAggregator` | [`proto/tap_aggregator_legacy.proto`](proto/tap_aggregator_legacy.proto) | Deprecated. Kept for existing tap-agents and will be removed. |
 
-#### Successful response format
+Both services accept zstd-compressed requests. Rust clients can use the generated clients and the
+conversions to and from `graph_tally_graph` types in this crate's `grpc` module.
 
-If the call is successful, the response format is as described in
-[the official spec](https://www.jsonrpc.org/specification#response_object), and in addition the `result` field is of the
-form:
+### `AggregateReceipts(RavRequest) returns (RavResponse)`
 
-```json
-{
-    "id": 0,
-    "jsonrpc": "2.0",
-    "result": {
-        "data": {...},
-        "warnings": [
-            {
-                "code": -32000,
-                "message": "Error message",
-                "data": {...}
-            }
-        ]
-    }
-}
-```
+Aggregates the given receipts, together with the optional `previous_rav`, into a new signed receipt
+aggregate voucher. The RAV is signed with the key configured for the payer named in the receipts.
 
-| Field      | Type     | Description                                                                                              |
-| ---------- | -------- | -------------------------------------------------------------------------------------------------------- |
-| `data`     | `Object` | The response data. Method specific, see each method's documentation.                                     |
-| `warnings` | `Array`  | (Optional) A list of warnings. If the list is empty, no warning field is added to the JSON-RPC response. |
-
-WARNING: Always check for warnings!
-
-Warning object format (similar to the standard JSON-RPC error object):
-
-| Field     | Type      | Description                                                                                      |
-| --------- | --------- | ------------------------------------------------------------------------------------------------ |
-| `code`    | `Integer` | A number that indicates the error type that occurred.                                            |
-| `message` | `String`  | A short description of the error.                                                                |
-| `data`    | `Object`  | (Optional) A primitive or structured value that contains additional information about the error. |
-
-We define these warning codes:
-
-- `-32051` API version deprecation
-
-  Also returns an object containing the method's supported versions in the `data` field. Example:
-
-  ```json
-  {
-      "id": 0,
-      "jsonrpc": "2.0",
-      "result": {
-          "data": {...},
-          "warnings": [
-              {
-                  "code": -32051,
-                  "data": {
-                      "versions_deprecated": [
-                          "0.0"
-                      ],
-                      "versions_supported": [
-                          "0.0",
-                          "0.1"
-                      ]
-                  },
-                  "message": "The API version 0.0 will be deprecated. Please check https://github.com/graphprotocol/graph-tally for more information."
-              }
-          ]
-      }
-  }
-  ```
-
-#### Error response format
-
-If the call fails, the error response format is as described in
-[the official spec](https://www.jsonrpc.org/specification#error_object).
-
-In addition to the official spec, we define a few special errors:
-
-- `-32001` Invalid API version.
-
-  Also returns an object containing the method's supported versions in the `data` field. Example:
-
-  ```json
-  {
-      "error": {
-          "code": -32001,
-          "data": {
-              "versions_deprecated": [
-                  "0.0"
-              ],
-              "versions_supported": [
-                  "0.0",
-                  "0.1"
-              ]
-          },
-          "message": "Unsupported API version: \"0.2\"."
-      },
-      "id": 0,
-      "jsonrpc": "2.0"
-  }
-  ```
-
-- `-32002` Aggregation error.
-
-  The aggregation function returned an error. Example:
-
-  ```json
-  {
-      "error": {
-          "code": -32002,
-          "message": "Signature verification failed. Expected 0x9858…da94, got 0x3ef9…a4a3"
-      },
-      "id": 0,
-      "jsonrpc": "2.0"
-  }
-  ```
-
-### Methods
-
-#### `api_versions()`
-
-[source](server::RpcServer::api_versions)
-
-Returns the versions of the Graph Tally JSON-RPC API implemented by this server.
-
-Example:
-
-*Request*:
-
-```json
-{
-    "jsonrpc": "2.0",
-    "id": 0,
-    "method": "api_versions",
-    "params": [
-        null
-    ]
-}
-```
-
-*Response*:
-
-```json
-{
-    "id": 0,
-    "jsonrpc": "2.0",
-    "result": {
-        "data": {
-            "versions_deprecated": [
-               "0.0"
-            ],
-            "versions_supported": [
-                "0.0",
-                "0.1"
-            ]
-        }
-    }
-}
-```
-
-#### `aggregate_receipts(api_version, receipts, previous_rav)`
-
-[source](server::RpcServer::aggregate_receipts)
-
-Aggregates the given receipts into a receipt aggregate voucher.
-Returns an error if the user expected API version is not supported.
-
-We recommend that the server is set-up to support a maximum HTTP request size of 10MB, in which case we guarantee that
-`aggregate_receipts` support a maximum of at least 15,000 receipts per call. If you have more than 15,000 receipts to
-aggregate, we recommend calling `aggregate_receipts` multiple times.
+With the default 10MB `--max-request-body-size`, a request fits at least 15,000 receipts (a receipt
+encodes to about 220 bytes). If you have more receipts to aggregate, call `AggregateReceipts` multiple
+times, passing the previous RAV each time.
 
 **Receipt Structure:**
 
@@ -322,105 +165,24 @@ aggregate, we recommend calling `aggregate_receipts` multiple times.
 
 **RAV Structure:**
 
-- `collectionId`: Collection identifier
+- `collection_id`: Collection identifier
 - `payer`: Payer address
-- `dataService`: Data service address
-- `serviceProvider`: Service provider address
-- `timestampNs`: Latest timestamp
-- `valueAggregate`: Total aggregated value
+- `data_service`: Data service address
+- `service_provider`: Service provider address
+- `timestamp_ns`: Latest timestamp
+- `value_aggregate`: Total aggregated value
 - `metadata`: Additional metadata (bytes)
 
-Example:
+Values are `Uint128` messages split into `high` and `low` 64-bit halves. Signatures are 65-byte
+`r || s || v` byte strings.
 
-*Request*:
+**Errors:**
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 0,
-  "method": "aggregate_receipts",
-  "params": [
-    "0.0",
-    [
-      {
-        "message": {
-          "collection_id": "0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddead",
-          "payer": "0xabababababababababababababababababababab",
-          "data_service": "0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead",
-          "service_provider": "0xbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef",
-          "timestamp_ns": 1685670449225087255,
-          "nonce": 11835827017881841442,
-          "value": 34
-        },
-        "signature": {
-          "r": "0xa9fa1acf3cc3be503612f75602e68cc22286592db1f4f944c78397cbe529353b",
-          "s": "0x566cfeb7e80a393021a443d5846c0734d25bcf54ed90d97effe93b1c8aef0911",
-          "v": 27
-        }
-      },
-      {
-        "message": {
-          "collection_id": "0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddead",
-          "payer": "0xabababababababababababababababababababab",
-          "data_service": "0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead",
-          "service_provider": "0xbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef",
-          "timestamp_ns": 1685670449225830106,
-          "nonce": 17711980309995246801,
-          "value": 23
-        },
-        "signature": {
-          "r": "0x51ca5a2b839558654326d3a3f544a97d94effb9a7dd9cac7492007bc974e91f0",
-          "s": "0x3d9d398ea6b0dd9fac97726f51c0840b8b314821fb4534cb40383850c431fd9e",
-          "v": 28
-        }
-      }
-    ],
-    {
-      "message": {
-        "collectionId": "0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddead",
-        "payer": "0xabababababababababababababababababababab",
-        "dataService": "0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead",
-        "serviceProvider": "0xbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef",
-        "timestampNs": 1685670449224324338,
-        "valueAggregate": 101,
-        "metadata": "0x"
-      },
-      "signature": {
-        "r": "0x601a1f399cf6223d1414a89b7bbc90ee13eeeec006bd59e0c96042266c6ad7dc",
-        "s": "0x3172e795bd190865afac82e3a8be5f4ccd4b65958529986c779833625875f0b2",
-        "v": 28
-      }
-    }
-  ]
-}
-```
-
-*Response*:
-
-```json
-{
-  "id": 0,
-  "jsonrpc": "2.0",
-  "result": {
-    "data": {
-      "message": {
-        "collectionId": "0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddeaddead",
-        "payer": "0xabababababababababababababababababababab",
-        "dataService": "0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead",
-        "serviceProvider": "0xbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef",
-        "timestampNs": 1685670449225830106,
-        "valueAggregate": 158,
-        "metadata": "0x"
-      },
-      "signature": {
-        "r": "0x60eb38374119bbabf1ac6960f532124ba2a9c5990d9fb50875b512e611847eb5",
-        "s": "0x1b9a330cc9e2ecbda340a4757afaee8f55b6dbf278428f8cf49dd5ad8438f83d",
-        "v": 27
-      }
-    }
-  }
-}
-```
+| Code | Meaning |
+| ---- | ------- |
+| `INVALID_ARGUMENT` | A receipt or the previous RAV could not be decoded (for example, a malformed address or signature). |
+| `FAILED_PRECONDITION` | Aggregation failed: an empty batch, a signature from a signer not accepted for that payer, a payer this aggregator holds no key for, mixed collections, duplicate signatures, or a receipt not newer than the previous RAV. The message says which. |
+| `OUT_OF_RANGE` | The request is larger than `--max-request-body-size`. |
 
 ## Metrics
 

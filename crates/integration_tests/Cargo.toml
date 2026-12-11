@@ -16,7 +16,7 @@ graph_tally_graph = { path = "../graph" }
 
 anyhow.workspace = true
 jsonrpsee = { workspace = true, features = ["jsonrpsee-http-client"] }
-jsonrpsee-core.workspace = true
+tonic.workspace = true
 rand.workspace = true
 tokio.workspace = true
 

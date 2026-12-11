@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "A JSON-RPC service for Graph Tally that lets clients request an aggregate receipt from a list of individual receipts."
+description = "A gRPC service for Graph Tally that lets clients request an aggregate receipt from a list of individual receipts."
 
 [[bin]]
 name = "graph_tally_aggregator"
@@ -17,25 +17,19 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
-hyper.workspace = true
-jsonrpsee.workspace = true
 lazy_static.workspace = true
 log.workspace = true
 prometheus.workspace = true
 prost.workspace = true
 rayon.workspace = true
 rdkafka.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-strum.workspace = true
 graph_tally_core = { path = "../../core" }
 graph_tally_graph = { path = "../../graph" }
 thegraph-core = { workspace = true, features = ["alloy-eip712"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tonic.workspace = true
 tonic-prost.workspace = true
-tower = { workspace = true, features = ["util", "steer", "limit", "timeout"] }
-tower-http = { workspace = true, features = ["timeout"] }
+tower = { workspace = true, features = ["util"] }
 tracing-subscriber.workspace = true
 
 [build-dependencies]

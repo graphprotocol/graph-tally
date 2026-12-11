@@ -1,36 +1,17 @@
-use std::{fmt::Debug, str::FromStr, sync::Arc, time::Duration};
+use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Result;
-use axum::{error_handling::HandleError, routing::post_service, BoxError, Router};
-use graph_tally_core::signed_message::Eip712SignedMessage;
-use graph_tally_graph::{Receipt, ReceiptAggregateVoucher};
-use hyper::StatusCode;
-use jsonrpsee::{
-    proc_macros::rpc,
-    server::{ServerBuilder, ServerConfig, ServerHandle, TowerService},
-};
 use lazy_static::lazy_static;
 use log::{error, info};
 use prometheus::{register_counter, register_int_counter, Counter, IntCounter};
 use thegraph_core::alloy::{dyn_abi::Eip712Domain, primitives::Address};
 use tokio::{net::TcpListener, signal, task::JoinHandle};
 use tonic::{codec::CompressionEncoding, service::Routes, Request, Response, Status};
-use tower::{layer::util::Identity, make::Shared};
-use tower_http::timeout::TimeoutLayer;
+use tower::make::Shared;
 
 #[allow(deprecated)]
 use crate::grpc::v2;
-use crate::{
-    aggregator,
-    api_versioning::{
-        graph_tally_rpc_api_versions_info, GraphTallyRpcApiVersion, GraphTallyRpcApiVersionsInfo,
-        GRAPH_TALLY_RPC_API_VERSIONS_DEPRECATED,
-    },
-    error_codes::{JsonRpcErrorCode, JsonRpcWarningCode},
-    grpc::graph_tally,
-    jsonrpsee_helpers::{JsonRpcError, JsonRpcResponse, JsonRpcResult, JsonRpcWarning},
-    signers::SignerRegistry,
-};
+use crate::{aggregator, grpc::graph_tally, signers::SignerRegistry};
 
 // Register the metrics into the global metrics registry.
 lazy_static! {
@@ -42,16 +23,6 @@ lazy_static! {
     static ref AGGREGATION_FAILURE_COUNTER: IntCounter = register_int_counter!(
         "aggregation_failure_count",
         "Number of failed receipt aggregation requests (for any reason)."
-    )
-    .unwrap();
-    static ref DEPRECATION_WARNING_COUNT: IntCounter = register_int_counter!(
-        "deprecation_warning_count",
-        "Number of deprecation warnings sent to clients."
-    )
-    .unwrap();
-    static ref VERSION_ERROR_COUNT: IntCounter = register_int_counter!(
-        "version_error_count",
-        "Number of API version errors sent to clients."
     )
     .unwrap();
     static ref TOTAL_AGGREGATED_RECEIPTS: IntCounter = register_int_counter!(
@@ -77,34 +48,6 @@ lazy_static! {
     .unwrap();
 }
 
-/// Generates the `RpcServer` trait that is used to define the JSON-RPC API.
-///
-/// Note that because of the way the `rpc` macro works, we cannot document the RpcServer trait here.
-/// (So even this very docstring will not appear in the generated documentation...)
-/// As a result, we document the JSON-RPC API in the `graph_tally_aggregator/README.md` file.
-/// Do not forget to update the documentation there if you make any changes to the JSON-RPC API.
-#[rpc(server)]
-pub trait Rpc {
-    /// Returns the versions of the Graph Tally JSON-RPC API implemented by this server.
-    #[method(name = "api_versions")]
-    fn api_versions(&self) -> JsonRpcResult<GraphTallyRpcApiVersionsInfo>;
-
-    /// Returns the EIP-712 domain separator information used by this server.
-    /// The client is able to verify the signatures of the receipts and receipt aggregate vouchers.
-    #[method(name = "eip712domain_info")]
-    fn eip712_domain_info(&self) -> JsonRpcResult<Eip712Domain>;
-
-    /// Aggregates the given receipts into a receipt aggregate voucher.
-    /// Returns an error if the user expected API version is not supported.
-    #[method(name = "aggregate_receipts")]
-    fn aggregate_receipts(
-        &self,
-        api_version: String,
-        receipts: Vec<Eip712SignedMessage<Receipt>>,
-        previous_rav: Option<Eip712SignedMessage<ReceiptAggregateVoucher>>,
-    ) -> JsonRpcResult<Eip712SignedMessage<ReceiptAggregateVoucher>>;
-}
-
 #[derive(Clone)]
 struct RpcImpl {
     // Shared rather than cloned per request: it holds private keys, and cloning them into
@@ -112,88 +55,6 @@ struct RpcImpl {
     signers: Arc<SignerRegistry>,
     domain_separator: Eip712Domain,
     kafka: Option<rdkafka::producer::ThreadedProducer<rdkafka::producer::DefaultProducerContext>>,
-}
-
-/// Helper method that checks if the given API version is supported.
-/// Returns an error if the API version is not supported.
-fn parse_api_version(api_version: &str) -> Result<GraphTallyRpcApiVersion, JsonRpcError> {
-    GraphTallyRpcApiVersion::from_str(api_version).map_err(|_| {
-        jsonrpsee::types::ErrorObject::owned(
-            JsonRpcErrorCode::InvalidVersion as i32,
-            format!("Unsupported API version: \"{api_version}\"."),
-            Some(graph_tally_rpc_api_versions_info()),
-        )
-    })
-}
-
-/// Helper method that checks if the given API version has a deprecation warning.
-/// Returns a warning if the API version is deprecated.
-fn check_api_version_deprecation(api_version: &GraphTallyRpcApiVersion) -> Option<JsonRpcWarning> {
-    if GRAPH_TALLY_RPC_API_VERSIONS_DEPRECATED.contains(api_version) {
-        Some(JsonRpcWarning::new(
-            JsonRpcWarningCode::DeprecatedVersion as i32,
-            format!(
-                "The API version {api_version} will be deprecated. \
-                Please check https://github.com/graphprotocol/timeline_aggregation_protocol for more information."
-            ),
-            Some(graph_tally_rpc_api_versions_info()),
-        ))
-    } else {
-        None
-    }
-}
-
-fn aggregate_receipts_(
-    api_version: String,
-    signers: &SignerRegistry,
-    domain_separator: &Eip712Domain,
-    receipts: Vec<Eip712SignedMessage<Receipt>>,
-    previous_rav: Option<Eip712SignedMessage<ReceiptAggregateVoucher>>,
-) -> JsonRpcResult<Eip712SignedMessage<ReceiptAggregateVoucher>> {
-    // Return an error if the API version is not supported.
-    let api_version = match parse_api_version(api_version.as_str()) {
-        Ok(v) => v,
-        Err(e) => {
-            VERSION_ERROR_COUNT.inc();
-            return Err(e);
-        }
-    };
-
-    // Add a warning if the API version is to be deprecated.
-    let mut warnings: Vec<JsonRpcWarning> = Vec::new();
-    if let Some(w) = check_api_version_deprecation(&api_version) {
-        warnings.push(w);
-        DEPRECATION_WARNING_COUNT.inc();
-    }
-
-    // Validate receipt batch is not empty
-    if receipts.is_empty() {
-        return Err(jsonrpsee::types::ErrorObject::owned(
-            JsonRpcErrorCode::Aggregation as i32,
-            "Cannot aggregate empty receipt batch".to_string(),
-            None::<()>,
-        ));
-    }
-
-    log::debug!("Processing receipts");
-
-    // Execute aggregation
-    let res = aggregator::check_and_aggregate_receipts(
-        domain_separator,
-        &receipts,
-        previous_rav,
-        signers,
-    );
-
-    // Handle aggregation error
-    match res {
-        Ok(res) => Ok(JsonRpcResponse::warn(res, warnings)),
-        Err(e) => Err(jsonrpsee::types::ErrorObject::owned(
-            JsonRpcErrorCode::Aggregation as i32,
-            e.to_string(),
-            None::<()>,
-        )),
-    }
 }
 
 #[allow(deprecated)]
@@ -307,125 +168,23 @@ impl graph_tally::graph_tally_aggregator_server::GraphTallyAggregator for RpcImp
     }
 }
 
-impl RpcServer for RpcImpl {
-    fn api_versions(&self) -> JsonRpcResult<GraphTallyRpcApiVersionsInfo> {
-        Ok(JsonRpcResponse::ok(graph_tally_rpc_api_versions_info()))
-    }
-
-    fn eip712_domain_info(&self) -> JsonRpcResult<Eip712Domain> {
-        Ok(JsonRpcResponse::ok(self.domain_separator.clone()))
-    }
-
-    fn aggregate_receipts(
-        &self,
-        api_version: String,
-        receipts: Vec<Eip712SignedMessage<Receipt>>,
-        previous_rav: Option<Eip712SignedMessage<ReceiptAggregateVoucher>>,
-    ) -> JsonRpcResult<Eip712SignedMessage<ReceiptAggregateVoucher>> {
-        // Values for Prometheus metrics
-        let receipts_grt: u128 = receipts.iter().map(|r| r.message.value).sum();
-        let receipts_count: u64 = receipts.len() as u64;
-
-        match aggregate_receipts_(
-            api_version,
-            &self.signers,
-            &self.domain_separator,
-            receipts,
-            previous_rav,
-        ) {
-            Ok(res) => {
-                TOTAL_GRT_AGGREGATED.inc_by(receipts_grt as f64);
-                TOTAL_AGGREGATED_RECEIPTS.inc_by(receipts_count);
-                AGGREGATION_SUCCESS_COUNTER.inc();
-                if let Some(kafka) = &self.kafka {
-                    produce_kafka_records(
-                        kafka,
-                        &res.data.message.payer,
-                        &res.data.message.collectionId,
-                        res.data.message.valueAggregate,
-                    );
-                }
-                Ok(res)
-            }
-            Err(e) => {
-                AGGREGATION_FAILURE_COUNTER.inc();
-                Err(e)
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub async fn run_server(
     port: u16,
     signers: Arc<SignerRegistry>,
     domain_separator: Eip712Domain,
     max_request_body_size: u32,
     max_response_body_size: u32,
-    max_concurrent_connections: u32,
-    request_timeout: Duration,
     kafka: Option<rdkafka::producer::ThreadedProducer<rdkafka::producer::DefaultProducerContext>>,
 ) -> Result<(JoinHandle<()>, std::net::SocketAddr)> {
-    // Setting up the JSON RPC server
     let rpc_impl = RpcImpl {
         signers,
         domain_separator,
         kafka,
     };
-    let (json_rpc_service, _) = create_json_rpc_service(
-        rpc_impl.clone(),
-        max_request_body_size,
-        max_response_body_size,
-        max_concurrent_connections,
-    )?;
+    let grpc_service =
+        create_grpc_service(rpc_impl, max_request_body_size, max_response_body_size)?;
 
-    async fn handle_anyhow_error(err: BoxError) -> (StatusCode, String) {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Something went wrong: {err}"),
-        )
-    }
-    let json_rpc_router = Router::new()
-        .route_service(
-            "/",
-            HandleError::new(post_service(json_rpc_service), handle_anyhow_error),
-        )
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            request_timeout,
-        ));
-
-    let grpc_service = create_grpc_service(rpc_impl)?;
-
-    let grpc_router = Router::new()
-        .layer(tower::limit::ConcurrencyLimitLayer::new(
-            max_concurrent_connections as usize,
-        ))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            request_timeout,
-        ))
-        .merge(grpc_service.into_axum_router());
-
-    let service = tower::steer::Steer::new(
-        [json_rpc_router, grpc_router],
-        |req: &hyper::Request<_>, _services: &[_]| {
-            if req
-                .headers()
-                .get(hyper::header::CONTENT_TYPE)
-                .map(|content_type| content_type.as_bytes())
-                .filter(|content_type| content_type.starts_with(b"application/grpc"))
-                .is_some()
-            {
-                // route to the gRPC service (second service element) when the
-                // header is set
-                1
-            } else {
-                // otherwise route to the REST service
-                0
-            }
-        },
-    );
+    let service = grpc_service.into_axum_router();
 
     // Create a `TcpListener` using tokio.
     let listener = TcpListener::bind(&format!("0.0.0.0:{port}"))
@@ -468,42 +227,30 @@ async fn shutdown_handler() {
     info!("Signal received, starting graceful shutdown");
 }
 
-fn create_grpc_service(rpc_impl: RpcImpl) -> Result<Routes> {
+fn create_grpc_service(
+    rpc_impl: RpcImpl,
+    max_request_body_size: u32,
+    max_response_body_size: u32,
+) -> Result<Routes> {
     // Register both the new GraphTallyAggregator and legacy TapAggregator services
     // The same implementation backs both services
     #[allow(deprecated)]
     let legacy_service = v2::tap_aggregator_server::TapAggregatorServer::new(rpc_impl.clone())
-        .accept_compressed(CompressionEncoding::Zstd);
+        .accept_compressed(CompressionEncoding::Zstd)
+        .max_decoding_message_size(max_request_body_size as usize)
+        .max_encoding_message_size(max_response_body_size as usize);
 
     let new_service =
         graph_tally::graph_tally_aggregator_server::GraphTallyAggregatorServer::new(rpc_impl)
-            .accept_compressed(CompressionEncoding::Zstd);
+            .accept_compressed(CompressionEncoding::Zstd)
+            .max_decoding_message_size(max_request_body_size as usize)
+            .max_encoding_message_size(max_response_body_size as usize);
 
     let grpc_service = Routes::new(legacy_service)
         .add_service(new_service)
         .prepare();
 
     Ok(grpc_service)
-}
-
-fn create_json_rpc_service(
-    rpc_impl: RpcImpl,
-    max_request_body_size: u32,
-    max_response_body_size: u32,
-    max_concurrent_connections: u32,
-) -> Result<(TowerService<Identity, Identity>, ServerHandle)> {
-    let config = ServerConfig::builder()
-        .max_request_body_size(max_request_body_size)
-        .max_response_body_size(max_response_body_size)
-        .max_connections(max_concurrent_connections)
-        .http_only()
-        .build();
-
-    let service_builder = ServerBuilder::new().set_config(config).to_service_builder();
-    use jsonrpsee::server::stop_channel;
-    let (stop_handle, server_handle) = stop_channel();
-    let handle = service_builder.build(rpc_impl.into_rpc(), stop_handle);
-    Ok((handle, server_handle))
 }
 
 fn produce_kafka_records<K: Debug>(
@@ -537,19 +284,26 @@ fn produce_kafka_records<K: Debug>(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 mod tests {
-    use std::{str::FromStr, sync::Arc, time::Duration};
+    use std::{net::SocketAddr, str::FromStr, sync::Arc};
 
     use graph_tally_core::{graph_tally_eip712_domain, signed_message::Eip712SignedMessage};
     use graph_tally_graph::{Receipt, ReceiptAggregateVoucher};
-    use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_params};
+    use prost::Message;
     use rstest::*;
     use thegraph_core::alloy::{
         dyn_abi::Eip712Domain,
         primitives::{Address, FixedBytes},
         signers::local::PrivateKeySigner,
     };
+    use tonic::{transport::Channel, Code};
 
-    use crate::{server, signers::SignerRegistry};
+    use crate::{
+        grpc::graph_tally::{
+            graph_tally_aggregator_client::GraphTallyAggregatorClient, RavRequest,
+        },
+        server,
+        signers::SignerRegistry,
+    };
 
     #[derive(Clone)]
     struct Keys {
@@ -561,6 +315,12 @@ mod tests {
         let wallet = PrivateKeySigner::random();
         let address = wallet.address();
         Keys { wallet, address }
+    }
+
+    async fn connect(addr: SocketAddr) -> GraphTallyAggregatorClient<Channel> {
+        GraphTallyAggregatorClient::connect(format!("http://127.0.0.1:{}", addr.port()))
+            .await
+            .unwrap()
     }
 
     #[fixture]
@@ -589,62 +349,13 @@ mod tests {
     }
 
     #[fixture]
-    fn http_request_size_limit() -> u32 {
+    fn max_request_body_size() -> u32 {
         100 * 1024
     }
 
     #[fixture]
-    fn http_response_size_limit() -> u32 {
+    fn max_response_body_size() -> u32 {
         100 * 1024
-    }
-
-    #[fixture]
-    fn http_max_concurrent_connections() -> u32 {
-        1
-    }
-
-    #[fixture]
-    fn request_timeout() -> Duration {
-        Duration::from_secs(60)
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn protocol_version(
-        payer: Address,
-        domain_separator: Eip712Domain,
-        http_request_size_limit: u32,
-        http_response_size_limit: u32,
-        http_max_concurrent_connections: u32,
-        request_timeout: Duration,
-    ) {
-        // The keys that will be used to sign the new RAVs
-        let keys_main = keys();
-
-        // Start the JSON-RPC server.
-        let (handle, local_addr) = server::run_server(
-            0,
-            Arc::new(SignerRegistry::build([(payer, keys_main.wallet.clone())], []).unwrap()),
-            domain_separator,
-            http_request_size_limit,
-            http_response_size_limit,
-            http_max_concurrent_connections,
-            request_timeout,
-            None,
-        )
-        .await
-        .unwrap();
-
-        // Start the JSON-RPC client.
-        let client = HttpClientBuilder::default()
-            .build(format!("http://127.0.0.1:{}", local_addr.port()))
-            .unwrap();
-        let _: server::JsonRpcResponse<server::GraphTallyRpcApiVersionsInfo> = client
-            .request("api_versions", rpc_params!(None::<()>))
-            .await
-            .unwrap();
-
-        handle.abort();
     }
 
     #[rstest]
@@ -653,16 +364,13 @@ mod tests {
     #[tokio::test]
     async fn signed_rav_is_valid_with_no_previous_rav(
         domain_separator: Eip712Domain,
-        http_request_size_limit: u32,
-        http_response_size_limit: u32,
-        http_max_concurrent_connections: u32,
-        request_timeout: Duration,
+        max_request_body_size: u32,
+        max_response_body_size: u32,
         collection_id: FixedBytes<32>,
         payer: Address,
         data_service: Address,
         service_provider: Address,
         #[case] values: Vec<u128>,
-        #[values("0.0")] api_version: &str,
         #[values(0, 1, 2)] random_seed: u64,
     ) {
         // The keys that will be used to sign the new RAVs
@@ -677,7 +385,7 @@ mod tests {
         // PRNG for selecting a random wallet
         let mut rng = StdRng::seed_from_u64(random_seed);
 
-        // Start the JSON-RPC server.
+        // Start the server.
         let (handle, local_addr) = server::run_server(
             0,
             Arc::new(
@@ -688,19 +396,14 @@ mod tests {
                 .unwrap(),
             ),
             domain_separator.clone(),
-            http_request_size_limit,
-            http_response_size_limit,
-            http_max_concurrent_connections,
-            request_timeout,
+            max_request_body_size,
+            max_response_body_size,
             None,
         )
         .await
         .unwrap();
 
-        // Start the JSON-RPC client.
-        let client = HttpClientBuilder::default()
-            .build(format!("http://127.0.0.1:{}", local_addr.port()))
-            .unwrap();
+        let mut client = connect(local_addr).await;
 
         // Create receipts
         let mut receipts = Vec::new();
@@ -717,16 +420,14 @@ mod tests {
         }
 
         // Skipping receipts validation in this test, aggregate_receipts assumes receipts are valid.
-        // Create RAV through the JSON-RPC server.
-        let res: server::JsonRpcResponse<Eip712SignedMessage<ReceiptAggregateVoucher>> = client
-            .request(
-                "aggregate_receipts",
-                rpc_params!(api_version, &receipts, None::<()>),
-            )
+        // Create RAV through the server.
+        let remote_rav = client
+            .aggregate_receipts(RavRequest::new(receipts.clone(), None))
             .await
+            .unwrap()
+            .into_inner()
+            .signed_rav()
             .unwrap();
-
-        let remote_rav = res.data;
 
         let local_rav = ReceiptAggregateVoucher::aggregate_receipts(
             collection_id,
@@ -753,16 +454,13 @@ mod tests {
     #[tokio::test]
     async fn signed_rav_is_valid_with_previous_rav(
         domain_separator: Eip712Domain,
-        http_request_size_limit: u32,
-        http_response_size_limit: u32,
-        http_max_concurrent_connections: u32,
-        request_timeout: Duration,
+        max_request_body_size: u32,
+        max_response_body_size: u32,
         collection_id: FixedBytes<32>,
         payer: Address,
         data_service: Address,
         service_provider: Address,
         #[case] values: Vec<u128>,
-        #[values("0.0")] api_version: &str,
         #[values(0, 1, 2, 3, 4)] random_seed: u64,
     ) {
         // The keys that will be used to sign the new RAVs
@@ -777,7 +475,7 @@ mod tests {
         // PRNG for selecting a random wallet
         let mut rng = StdRng::seed_from_u64(random_seed);
 
-        // Start the JSON-RPC server.
+        // Start the server.
         let (handle, local_addr) = server::run_server(
             0,
             Arc::new(
@@ -788,19 +486,14 @@ mod tests {
                 .unwrap(),
             ),
             domain_separator.clone(),
-            http_request_size_limit,
-            http_response_size_limit,
-            http_max_concurrent_connections,
-            request_timeout,
+            max_request_body_size,
+            max_response_body_size,
             None,
         )
         .await
         .unwrap();
 
-        // Start the JSON-RPC client.
-        let client = HttpClientBuilder::default()
-            .build(format!("http://127.0.0.1:{}", local_addr.port()))
-            .unwrap();
+        let mut client = connect(local_addr).await;
 
         // Create receipts
         let mut receipts = Vec::new();
@@ -833,160 +526,41 @@ mod tests {
         )
         .unwrap();
 
-        // Create new RAV from last half of receipts and prev_rav through the JSON-RPC server
-        let res: server::JsonRpcResponse<Eip712SignedMessage<ReceiptAggregateVoucher>> = client
-            .request(
-                "aggregate_receipts",
-                rpc_params!(
-                    api_version,
-                    &receipts[receipts.len() / 2..receipts.len()],
-                    Some(signed_prev_rav)
-                ),
-            )
+        // Create new RAV from last half of receipts and prev_rav through the server
+        let rav = client
+            .aggregate_receipts(RavRequest::new(
+                receipts[receipts.len() / 2..receipts.len()].to_vec(),
+                Some(signed_prev_rav),
+            ))
             .await
+            .unwrap()
+            .into_inner()
+            .signed_rav()
             .unwrap();
-
-        let rav = res.data;
 
         assert!(rav.recover_signer(&domain_separator).unwrap() == keys_main.address);
 
         handle.abort();
     }
 
-    #[rstest]
-    #[tokio::test]
-    async fn invalid_api_version(
-        domain_separator: Eip712Domain,
-        http_request_size_limit: u32,
-        http_response_size_limit: u32,
-        http_max_concurrent_connections: u32,
-        request_timeout: Duration,
-        collection_id: FixedBytes<32>,
-        payer: Address,
-        data_service: Address,
-        service_provider: Address,
-    ) {
-        // The keys that will be used to sign the new RAVs
-        let keys_main = keys();
-
-        // Start the JSON-RPC server.
-        let (handle, local_addr) = server::run_server(
-            0,
-            Arc::new(SignerRegistry::build([(payer, keys_main.wallet.clone())], []).unwrap()),
-            domain_separator.clone(),
-            http_request_size_limit,
-            http_response_size_limit,
-            http_max_concurrent_connections,
-            request_timeout,
-            None,
-        )
-        .await
-        .unwrap();
-
-        // Start the JSON-RPC client.
-        let client = HttpClientBuilder::default()
-            .build(format!("http://127.0.0.1:{}", local_addr.port()))
-            .unwrap();
-
-        // Create receipts
-        let receipts = vec![Eip712SignedMessage::new(
-            &domain_separator,
-            Receipt::new(collection_id, payer, data_service, service_provider, 42).unwrap(),
-            &keys_main.wallet,
-        )
-        .unwrap()];
-
-        // Skipping receipts validation in this test, aggregate_receipts assumes receipts are valid.
-        // Create RAV through the JSON-RPC server.
-        let res: Result<
-            server::JsonRpcResponse<Eip712SignedMessage<ReceiptAggregateVoucher>>,
-            jsonrpsee::core::ClientError,
-        > = client
-            .request(
-                "aggregate_receipts",
-                rpc_params!("invalid version string", &receipts, None::<()>),
-            )
-            .await;
-
-        assert!(res.is_err());
-
-        // Make sure the JSON-RPC error is "invalid version"
-        assert!(res
-            .as_ref()
-            .unwrap_err()
-            .to_string()
-            .contains("Unsupported API version"));
-
-        // Check the API versions returned by the server
-        match res.expect_err("Expected an error") {
-            jsonrpsee::core::ClientError::Call(err) => {
-                let versions: server::GraphTallyRpcApiVersionsInfo =
-                    serde_json::from_str(err.data().unwrap().get()).unwrap();
-                assert!(versions
-                    .versions_supported
-                    .contains(&server::GraphTallyRpcApiVersion::V0_0));
-            }
-            _ => panic!("Expected data in error"),
-        }
-
-        handle.abort();
-    }
-
-    /// Test that the server returns an error when the request size exceeds the limit.
-    /// The server should return HTTP 413 (Request Entity Too Large).
-    /// In this test, the request size limit is set to 100 kB, and we are expecting
-    /// that to fit about 250 receipts. We also test with 300 receipts, which should
-    /// exceed the limit.
-    /// We conclude that a limit of 10MB should fit about 25k receipts, and thus
-    /// the Graph Tally spec will require that the aggregator supports up to 15k receipts
-    /// per aggregation request as a safe limit.
+    /// Test that the server rejects a request whose message exceeds the configured request
+    /// body size, and accepts one that fits exactly.
     #[rstest]
     #[tokio::test]
     async fn request_size_limit(
         domain_separator: Eip712Domain,
-        http_response_size_limit: u32,
-        http_max_concurrent_connections: u32,
-        request_timeout: Duration,
+        max_response_body_size: u32,
         collection_id: FixedBytes<32>,
         payer: Address,
         data_service: Address,
         service_provider: Address,
-        #[values("0.0")] api_version: &str,
     ) {
         // The keys that will be used to sign the new RAVs
         let keys_main = keys();
 
-        // Set the request byte size limit to a value that easily triggers the HTTP 413
-        // error.
-        let http_request_size_limit = 100 * 1024;
-
-        // Number of receipts that is just above the number that would fit within the
-        // request size limit. V2 receipts are larger than V1 (more fields), so this
-        // value accounts for the larger receipt size.
-        let number_of_receipts_to_exceed_limit = 210;
-
-        // Start the JSON-RPC server.
-        let (handle, local_addr) = server::run_server(
-            0,
-            Arc::new(SignerRegistry::build([(payer, keys_main.wallet.clone())], []).unwrap()),
-            domain_separator.clone(),
-            http_request_size_limit,
-            http_response_size_limit,
-            http_max_concurrent_connections,
-            request_timeout,
-            None,
-        )
-        .await
-        .unwrap();
-
-        // Start the JSON-RPC client.
-        let client = HttpClientBuilder::default()
-            .build(format!("http://127.0.0.1:{}", local_addr.port()))
-            .unwrap();
-
         // Create receipts
         let mut receipts = Vec::new();
-        for _ in 1..number_of_receipts_to_exceed_limit {
+        for _ in 0..200 {
             receipts.push(
                 Eip712SignedMessage::new(
                     &domain_separator,
@@ -1004,39 +578,32 @@ mod tests {
             );
         }
 
+        // Size the limit to the encoded request minus its last receipt, so that request fits
+        // exactly and the full one is over by one receipt.
+        let fits = RavRequest::new(receipts[..receipts.len() - 1].to_vec(), None);
+        let too_large = RavRequest::new(receipts, None);
+        let max_request_body_size = fits.encoded_len() as u32;
+
+        // Start the server.
+        let (handle, local_addr) = server::run_server(
+            0,
+            Arc::new(SignerRegistry::build([(payer, keys_main.wallet.clone())], []).unwrap()),
+            domain_separator.clone(),
+            max_request_body_size,
+            max_response_body_size,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut client = connect(local_addr).await;
+
         // Skipping receipts validation in this test, aggregate_receipts assumes receipts are valid.
-        // Create RAV through the JSON-RPC server.
-        // Test with a number of receipts that stays within request size limit
-        let res: Result<
-            server::JsonRpcResponse<Eip712SignedMessage<ReceiptAggregateVoucher>>,
-            jsonrpsee::core::ClientError,
-        > = client
-            .request(
-                "aggregate_receipts",
-                rpc_params!(
-                    api_version,
-                    &receipts[..number_of_receipts_to_exceed_limit - 50],
-                    None::<()>
-                ),
-            )
-            .await;
-        assert!(res.is_ok());
+        let res = client.aggregate_receipts(fits).await;
+        assert!(res.is_ok(), "{res:?}");
 
-        // Create RAV through the JSON-RPC server.
-        // Test with all receipts to exceed request size limit
-        let res: Result<
-            server::JsonRpcResponse<Eip712SignedMessage<ReceiptAggregateVoucher>>,
-            jsonrpsee::core::ClientError,
-        > = client
-            .request(
-                "aggregate_receipts",
-                rpc_params!(api_version, &receipts, None::<()>),
-            )
-            .await;
-
-        assert!(res.is_err());
-        // Make sure the error is a HTTP 413 Content Too Large
-        assert!(res.unwrap_err().to_string().contains("413"));
+        let status = client.aggregate_receipts(too_large).await.unwrap_err();
+        assert_eq!(status.code(), Code::OutOfRange, "{status:?}");
 
         handle.abort();
     }
