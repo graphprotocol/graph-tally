@@ -11,17 +11,19 @@ use std::{
 };
 
 use anyhow::{Error, Result};
-use graph_tally_aggregator::{jsonrpsee_helpers, server as agg_server, signers::SignerRegistry};
+use graph_tally_aggregator::{
+    grpc::graph_tally::{graph_tally_aggregator_client::GraphTallyAggregatorClient, RavRequest},
+    server as agg_server,
+    signers::SignerRegistry,
+};
 use graph_tally_core::{
     graph_tally_eip712_domain,
     manager::context::memory::{checks::get_full_list_of_checks, *},
     receipt::checks::{CheckList, StatefulTimestampCheck},
     signed_message::{Eip712SignedMessage, MessageId},
 };
-use graph_tally_graph::{Receipt, SignedRav, SignedReceipt};
-use jsonrpsee::{
-    core::client::ClientT, http_client::HttpClientBuilder, rpc_params, server::ServerHandle,
-};
+use graph_tally_graph::{Receipt, SignedReceipt};
+use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, server::ServerHandle};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rstest::*;
 use thegraph_core::alloy::{
@@ -42,16 +44,6 @@ fn http_request_size_limit() -> u32 {
 #[fixture]
 fn http_response_size_limit() -> u32 {
     100 * 1024
-}
-
-#[fixture]
-fn http_max_concurrent_connections() -> u32 {
-    2
-}
-
-#[fixture]
-fn aggregate_server_api_version() -> String {
-    "0.0".to_string()
 }
 
 // Test parameters: num_queries is the number of unique "queries" available to a client
@@ -384,7 +376,6 @@ async fn single_indexer_test_server(
     domain_separator: Eip712Domain,
     http_request_size_limit: u32,
     http_response_size_limit: u32,
-    http_max_concurrent_connections: u32,
     indexer_1_context: ContextFixture,
     available_escrow: u128,
     receipt_threshold_1: u64,
@@ -395,7 +386,6 @@ async fn single_indexer_test_server(
         domain_separator.clone(),
         http_request_size_limit,
         http_response_size_limit,
-        http_max_concurrent_connections,
     )
     .await?;
     let ContextFixture { context, checks } = indexer_1_context;
@@ -423,7 +413,6 @@ async fn two_indexers_test_servers(
     domain_separator: Eip712Domain,
     http_request_size_limit: u32,
     http_response_size_limit: u32,
-    http_max_concurrent_connections: u32,
     indexer_1_context: ContextFixture,
     indexer_2_context: ContextFixture,
     available_escrow: u128,
@@ -442,7 +431,6 @@ async fn two_indexers_test_servers(
         domain_separator.clone(),
         http_request_size_limit,
         http_response_size_limit,
-        http_max_concurrent_connections,
     )
     .await?;
     let ContextFixture {
@@ -493,7 +481,6 @@ async fn single_indexer_wrong_sender_test_server(
     domain_separator: Eip712Domain,
     http_request_size_limit: u32,
     http_response_size_limit: u32,
-    http_max_concurrent_connections: u32,
     indexer_1_context: ContextFixture,
     available_escrow: u128,
     receipt_threshold_1: u64,
@@ -504,7 +491,6 @@ async fn single_indexer_wrong_sender_test_server(
         domain_separator.clone(),
         http_request_size_limit,
         http_response_size_limit,
-        http_max_concurrent_connections,
     )
     .await?;
     let ContextFixture {
@@ -736,7 +722,6 @@ async fn test_graph_tally_aggregator_rav_timestamp_cuttoff(
     domain_separator: Eip712Domain,
     http_request_size_limit: u32,
     http_response_size_limit: u32,
-    http_max_concurrent_connections: u32,
     repeated_timestamp_request: Vec<Eip712SignedMessage<Receipt>>,
     repeated_timestamp_incremented_by_one_request: Vec<Eip712SignedMessage<Receipt>>,
     receipt_threshold_1: u64,
@@ -747,10 +732,9 @@ async fn test_graph_tally_aggregator_rav_timestamp_cuttoff(
         domain_separator,
         http_request_size_limit,
         http_response_size_limit,
-        http_max_concurrent_connections,
     )
     .await?;
-    let client = HttpClientBuilder::default().build(format!("http://{sender_addr}"))?;
+    let mut client = GraphTallyAggregatorClient::connect(format!("http://{sender_addr}")).await?;
 
     // This is the first part of the test, two batches of receipts are sent to the aggregator.
     // The second batch has one receipt with the same timestamp as the latest receipt in the first batch.
@@ -760,19 +744,15 @@ async fn test_graph_tally_aggregator_rav_timestamp_cuttoff(
     let first_batch = &requests[0..receipt_threshold_1 as usize];
     let second_batch = &requests[receipt_threshold_1 as usize..2 * receipt_threshold_1 as usize];
 
-    let params = rpc_params!(&aggregate_server_api_version(), &first_batch, None::<()>);
-    let first_rav_response: jsonrpsee_helpers::JsonRpcResponse<SignedRav> =
-        client.request("aggregate_receipts", params).await?;
+    let first_rav = client
+        .aggregate_receipts(RavRequest::new(first_batch.to_vec(), None))
+        .await?
+        .into_inner()
+        .signed_rav()?;
 
-    let params = rpc_params!(
-        &aggregate_server_api_version(),
-        &second_batch,
-        first_rav_response.data
-    );
-    let second_rav_response: Result<
-        jsonrpsee_helpers::JsonRpcResponse<SignedRav>,
-        jsonrpsee::core::ClientError,
-    > = client.request("aggregate_receipts", params).await;
+    let second_rav_response = client
+        .aggregate_receipts(RavRequest::new(second_batch.to_vec(), Some(first_rav)))
+        .await;
     assert!(
         second_rav_response.is_err(),
         "Should have failed RAV request"
@@ -785,24 +765,24 @@ async fn test_graph_tally_aggregator_rav_timestamp_cuttoff(
     let first_batch = &requests[0..receipt_threshold_1 as usize];
     let second_batch = &requests[receipt_threshold_1 as usize..2 * receipt_threshold_1 as usize];
 
-    let params = rpc_params!(&aggregate_server_api_version(), &first_batch, None::<()>);
-    let first_rav_response: jsonrpsee_helpers::JsonRpcResponse<SignedRav> =
-        client.request("aggregate_receipts", params).await?;
+    let first_rav = client
+        .aggregate_receipts(RavRequest::new(first_batch.to_vec(), None))
+        .await?
+        .into_inner()
+        .signed_rav()?;
 
-    let params = rpc_params!(
-        &aggregate_server_api_version(),
-        &second_batch,
-        first_rav_response.data
-    );
-    let second_rav_response: jsonrpsee_helpers::JsonRpcResponse<SignedRav> =
-        client.request("aggregate_receipts", params).await?;
+    let second_rav = client
+        .aggregate_receipts(RavRequest::new(second_batch.to_vec(), Some(first_rav)))
+        .await?
+        .into_inner()
+        .signed_rav()?;
 
     // Compute the expected aggregate value and check that it matches the latest RAV.
     let mut expected_value = 0;
     for receipt in first_batch.iter().chain(second_batch.iter()) {
         expected_value += receipt.message.value;
     }
-    assert!(expected_value == second_rav_response.data.message.valueAggregate);
+    assert!(expected_value == second_rav.message.valueAggregate);
 
     sender_handle.abort();
     Ok(())
@@ -862,7 +842,6 @@ async fn start_indexer_server(
         required_checks,
         receipt_threshold,
         aggregate_server_address,
-        aggregate_server_api_version(),
     )
     .await?;
 
@@ -875,7 +854,6 @@ async fn start_sender_aggregator(
     domain_separator: Eip712Domain,
     http_request_size_limit: u32,
     http_response_size_limit: u32,
-    http_max_concurrent_connections: u32,
 ) -> Result<(JoinHandle<()>, SocketAddr)> {
     let http_port = {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -892,7 +870,6 @@ async fn start_sender_aggregator(
         domain_separator,
         http_request_size_limit,
         http_response_size_limit,
-        http_max_concurrent_connections,
         Duration::from_secs(60),
         None,
     )

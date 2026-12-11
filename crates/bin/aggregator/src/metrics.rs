@@ -2,8 +2,7 @@ use std::{net::SocketAddr, panic};
 
 use axum::{http::StatusCode, response::IntoResponse, routing::get, serve, Router};
 use futures_util::FutureExt;
-use jsonrpsee::tracing::error;
-use log::{debug, info};
+use log::{debug, error, info};
 use prometheus::TextEncoder;
 use tokio::net::TcpListener;
 

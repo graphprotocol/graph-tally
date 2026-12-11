@@ -4,7 +4,9 @@ use std::sync::{
 };
 
 use anyhow::{Error, Result};
-use graph_tally_aggregator::jsonrpsee_helpers;
+use graph_tally_aggregator::grpc::graph_tally::{
+    graph_tally_aggregator_client::GraphTallyAggregatorClient, RavRequest,
+};
 use graph_tally_core::{
     manager::{
         adapters::{RavRead, RavStore, ReceiptRead, ReceiptStore, SignatureChecker},
@@ -12,16 +14,14 @@ use graph_tally_core::{
     },
     receipt::{checks::CheckList, Context},
 };
-use graph_tally_graph::{ReceiptAggregateVoucher, SignedRav, SignedReceipt};
+use graph_tally_graph::{ReceiptAggregateVoucher, SignedReceipt};
 use jsonrpsee::{
     core::async_trait,
-    http_client::{HttpClient, HttpClientBuilder},
     proc_macros::rpc,
-    rpc_params,
     server::{ServerBuilder, ServerConfig, ServerHandle},
 };
-use jsonrpsee_core::client::ClientT;
 use thegraph_core::alloy::dyn_abi::Eip712Domain;
+use tonic::transport::{Channel, Endpoint};
 /// Rpc trait represents a JSON-RPC server that has a single async method `request`.
 /// This method is designed to handle incoming JSON-RPC requests.
 #[rpc(server)]
@@ -40,12 +40,12 @@ pub trait Rpc {
 /// initial_checks is a list of checks that needs to be performed for every incoming request.
 /// receipt_count is a thread-safe counter that increments with each receipt verified and stored.
 /// threshold is a limit to which receipt_count can increment, after reaching which RAV request is triggered.
-/// aggregator_client is an HTTP client used for making JSON-RPC requests to another server.
+/// aggregator_client is a gRPC client used for requesting RAVs from the aggregator.
 pub struct RpcManager<E> {
     manager: Arc<Manager<E, SignedReceipt>>, // Manager object reference counted with an Arc
     receipt_count: Arc<AtomicU64>,           // Thread-safe atomic counter for receipts
     threshold: u64,                          // The count at which a RAV request will be triggered
-    aggregator_client: (HttpClient, String), // HTTP client for sending requests to the aggregator server
+    aggregator_client: GraphTallyAggregatorClient<Channel>, // gRPC client for the aggregator server
 }
 
 /// Implementation for `RpcManager`, includes the constructor and the `request` method.
@@ -61,7 +61,6 @@ where
         required_checks: CheckList<SignedReceipt>,
         threshold: u64,
         aggregate_server_address: String,
-        aggregate_server_api_version: String,
     ) -> Result<Self> {
         Ok(Self {
             manager: Arc::new(Manager::<E, SignedReceipt>::new(
@@ -71,9 +70,8 @@ where
             )),
             receipt_count: Arc::new(AtomicU64::new(0)),
             threshold,
-            aggregator_client: (
-                HttpClientBuilder::default().build(aggregate_server_address)?,
-                aggregate_server_api_version,
+            aggregator_client: GraphTallyAggregatorClient::new(
+                Endpoint::from_shared(aggregate_server_address)?.connect_lazy(),
             ),
         })
     }
@@ -146,7 +144,6 @@ pub async fn run_server<E>(
     required_checks: CheckList<SignedReceipt>, // Vector of required checks to be performed on each request
     threshold: u64,                            // The count at which a RAV request will be triggered
     aggregate_server_address: String,          // Address of the aggregator server
-    aggregate_server_api_version: String,      // API version of the aggregator server
 ) -> Result<(ServerHandle, std::net::SocketAddr)>
 where
     E: ReceiptStore<SignedReceipt>
@@ -174,7 +171,6 @@ where
         required_checks,
         threshold,
         aggregate_server_address,
-        aggregate_server_api_version,
     )?;
 
     let handle = server.start(rpc_manager.into_rpc());
@@ -185,7 +181,7 @@ where
 async fn request_rav<E>(
     manager: &Arc<Manager<E, SignedReceipt>>,
     time_stamp_buffer: u64, // Buffer for timestamping, see graph_tally_core for details
-    aggregator_client: &(HttpClient, String), // HttpClient for making requests to the graph_tally_aggregator server
+    aggregator_client: &GraphTallyAggregatorClient<Channel>, // gRPC client for the graph_tally_aggregator server
     threshold: usize,
 ) -> Result<()>
 where
@@ -200,23 +196,24 @@ where
         .await?;
 
     // To-do: Need to add previous RAV, when Manager supports replacing receipts
-    let params = rpc_params!(
-        &aggregator_client.1,
-        &rav_request
+    let request = RavRequest::new(
+        rav_request
             .valid_receipts
             .iter()
-            .map(|receipt| receipt.signed_receipt())
-            .collect::<Vec<_>>(),
-        rav_request.previous_rav
+            .map(|receipt| receipt.signed_receipt().clone())
+            .collect(),
+        rav_request.previous_rav,
     );
 
-    // Call the aggregate_receipts method on the other server
-    let remote_rav_result: jsonrpsee_helpers::JsonRpcResponse<SignedRav> = aggregator_client
-        .0
-        .request("aggregate_receipts", params)
-        .await?;
+    // Call the aggregate_receipts method on the aggregator
+    let remote_rav = aggregator_client
+        .clone()
+        .aggregate_receipts(request)
+        .await?
+        .into_inner()
+        .signed_rav()?;
     manager
-        .verify_and_store_rav(rav_request.expected_rav?, remote_rav_result.data)
+        .verify_and_store_rav(rav_request.expected_rav?, remote_rav)
         .await?;
 
     // For these tests, we expect every receipt to be valid, i.e. there should be no invalid receipts, nor any missing receipts (less than the expected threshold).

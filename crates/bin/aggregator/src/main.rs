@@ -14,7 +14,7 @@ use thegraph_core::alloy::{
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// Port to listen on for JSON-RPC requests.
+    /// Port to listen on for gRPC requests.
     /// Defaults to 8080.
     #[arg(long, default_value_t = 8080, env = "GRAPH_TALLY_PORT")]
     port: u16,
@@ -36,20 +36,15 @@ struct Args {
     #[arg(long, env = "GRAPH_TALLY_ACCEPTED_SIGNERS")]
     accepted_signers: Option<String>,
 
-    /// Maximum request body size in bytes.
-    /// Defaults to 10MB.
-    #[arg(long, default_value_t = 10 * 1024 * 1024, env = "GRAPH_TALLY_MAX_REQUEST_BODY_SIZE")]
+    /// Maximum size of a decoded gRPC request message in bytes.
+    /// Defaults to 4MiB, tonic's own default.
+    #[arg(long, default_value_t = 4 * 1024 * 1024, env = "GRAPH_TALLY_MAX_REQUEST_BODY_SIZE")]
     max_request_body_size: u32,
 
-    /// Maximum response body size in bytes.
+    /// Maximum size of an encoded gRPC response message in bytes.
     /// Defaults to 100kB.
     #[arg(long, default_value_t = 100 * 1024, env = "GRAPH_TALLY_MAX_RESPONSE_BODY_SIZE")]
     max_response_body_size: u32,
-
-    /// Maximum number of concurrent connections.
-    /// Defaults to 32.
-    #[arg(long, default_value_t = 32, env = "GRAPH_TALLY_MAX_CONNECTIONS")]
-    max_connections: u32,
 
     /// Maximum time in seconds allowed for processing a request.
     /// This timeout protects against Slowloris-style DoS attacks by ensuring
@@ -83,7 +78,6 @@ impl std::fmt::Debug for Args {
             .field("accepted_signers", &self.accepted_signers)
             .field("max_request_body_size", &self.max_request_body_size)
             .field("max_response_body_size", &self.max_response_body_size)
-            .field("max_connections", &self.max_connections)
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("metrics_port", &self.metrics_port)
             .field("domain_chain_id", &self.domain_chain_id)
@@ -97,9 +91,8 @@ impl std::fmt::Debug for Args {
 async fn main() -> Result<()> {
     // Initialize the logger.
     // Set the log level by setting the RUST_LOG environment variable.
-    // We prefer using tracing_subscriber as the logging backend because jsonrpsee
-    // uses it, and it shows jsonrpsee log spans in the logs (to see client IP, etc).
-    // See https://github.com/paritytech/jsonrpsee/pull/922 for more info.
+    // We prefer using tracing_subscriber as the logging backend because tonic and hyper
+    // emit tracing events, and it also captures our own `log` records.
     tracing_subscriber::fmt::init();
 
     let args = Args::parse();
@@ -140,7 +133,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    // Start the JSON-RPC server.
+    // Start the gRPC server.
     // This await is non-blocking
     let (handle, _) = server::run_server(
         args.port,
@@ -148,7 +141,6 @@ async fn main() -> Result<()> {
         domain_separator,
         args.max_request_body_size,
         args.max_response_body_size,
-        args.max_connections,
         Duration::from_secs(args.request_timeout_secs),
         kafka,
     )

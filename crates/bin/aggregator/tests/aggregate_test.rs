@@ -1,14 +1,14 @@
 use std::{str::FromStr, sync::Arc, time::Duration};
 
+#[allow(deprecated)]
+use graph_tally_aggregator::grpc::v2;
 use graph_tally_aggregator::{
     grpc::graph_tally::{graph_tally_aggregator_client::GraphTallyAggregatorClient, RavRequest},
-    jsonrpsee_helpers::JsonRpcResponse,
     server,
     signers::SignerRegistry,
 };
 use graph_tally_core::{graph_tally_eip712_domain, signed_message::Eip712SignedMessage};
-use graph_tally_graph::{Receipt, ReceiptAggregateVoucher};
-use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_params};
+use graph_tally_graph::Receipt;
 use thegraph_core::alloy::{
     primitives::{Address, FixedBytes},
     signers::local::PrivateKeySigner,
@@ -16,6 +16,7 @@ use thegraph_core::alloy::{
 use tonic::codec::CompressionEncoding;
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn aggregation_test() {
     let domain_separator = graph_tally_eip712_domain(1, Address::ZERO);
 
@@ -25,7 +26,6 @@ async fn aggregation_test() {
 
     let max_request_body_size = 1024 * 100;
     let max_response_body_size = 1024 * 100;
-    let max_concurrent_connections = 1;
 
     let (join_handle, local_addr) = server::run_server(
         0,
@@ -33,7 +33,6 @@ async fn aggregation_test() {
         domain_separator.clone(),
         max_request_body_size,
         max_response_body_size,
-        max_concurrent_connections,
         Duration::from_secs(60),
         None,
     )
@@ -68,22 +67,19 @@ async fn aggregation_test() {
     let res = client.aggregate_receipts(rav_request).await.unwrap();
     let signed_rav: graph_tally_graph::SignedRav = res.into_inner().signed_rav().unwrap();
 
-    let sender_aggregator = HttpClientBuilder::default().build(&endpoint).unwrap();
+    // The legacy service must keep answering existing tap-agents with the same RAV.
+    let mut legacy_client = v2::tap_aggregator_client::TapAggregatorClient::connect(endpoint)
+        .await
+        .unwrap()
+        .send_compressed(CompressionEncoding::Zstd);
 
-    let previous_rav: Option<graph_tally_graph::SignedRav> = None;
-
-    let response: JsonRpcResponse<Eip712SignedMessage<ReceiptAggregateVoucher>> = sender_aggregator
-        .request(
-            "aggregate_receipts",
-            rpc_params!(
-                "0.0", // API version
-                receipts,
-                previous_rav
-            ),
-        )
+    let legacy_request = v2::RavRequest::new(receipts, None);
+    let res = legacy_client
+        .aggregate_receipts(legacy_request)
         .await
         .unwrap();
-    let response = response.data;
-    assert_eq!(signed_rav, response);
+    let legacy_signed_rav: graph_tally_graph::SignedRav = res.into_inner().signed_rav().unwrap();
+
+    assert_eq!(signed_rav, legacy_signed_rav);
     join_handle.abort();
 }
